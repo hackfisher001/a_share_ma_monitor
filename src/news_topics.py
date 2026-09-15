@@ -16,6 +16,9 @@ class NewsTopic:
     keywords: tuple[str, ...]
     codes: tuple[str, ...]
     exclude: tuple[str, ...] = ()
+    # Static textbook linkage, not a prediction for today's headline.
+    # Shown as「常识」next to the measured「今日涨跌」line.
+    bias: str = ""
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,7 @@ def load_news_topics(path: Path) -> NewsTopicsConfig:
                     for k in (raw.get("exclude") or [])
                     if str(k).strip()
                 ),
+                bias=str(raw.get("bias") or "").strip(),
             )
         )
     return NewsTopicsConfig(

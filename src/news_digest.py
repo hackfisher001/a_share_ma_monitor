@@ -140,6 +140,7 @@ def _day_change(bundle: QuoteBundle) -> float | None:
 
 
 def _impact_line(hit: TopicHit, bundles: list[QuoteBundle]) -> str:
+    """Measured same-day moves for linked symbols — not a causal forecast."""
     index = _bundle_map(bundles)
     parts: list[str] = []
     moves: list[float] = []
@@ -155,20 +156,27 @@ def _impact_line(hit: TopicHit, bundles: list[QuoteBundle]) -> str:
             parts.append(f"{b.name}({b.code}) {chg:+.2f}%")
             moves.append(chg)
     if not parts:
-        return "可能影响：—"
+        return "今日涨跌：—"
     direction = ""
     if moves:
         up = sum(1 for m in moves if m > 0.15)
         down = sum(1 for m in moves if m < -0.15)
         if up and not down:
-            direction = "｜今日多数同向上涨"
+            direction = "｜多数同向上涨"
         elif down and not up:
-            direction = "｜今日多数同向下跌"
+            direction = "｜多数同向下跌"
         elif up and down:
-            direction = "｜今日涨跌分化"
+            direction = "｜涨跌分化"
         else:
-            direction = "｜今日变动不大"
-    return "可能影响：" + "、".join(parts) + direction
+            direction = "｜变动不大"
+    return "今日涨跌：" + "、".join(parts) + direction
+
+
+def _bias_line(hit: TopicHit) -> str | None:
+    bias = (hit.topic.bias or "").strip()
+    if not bias:
+        return None
+    return f"常识：{bias}"
 
 
 def polish_facts_with_deepseek(hits: list[TopicHit]) -> None:
@@ -243,11 +251,17 @@ def build_news_markdown(
 ) -> str | None:
     if not hits:
         return None
-    blocks = [f"**{heading}**（按持仓话题筛选，最多 {len(hits)} 条）"]
+    blocks = [
+        f"**{heading}**（按持仓话题筛选，最多 {len(hits)} 条；"
+        "常识=教科书传导，今日涨跌=实测，二者可能不一致）"
+    ]
     for hit in hits:
-        blocks.append(
-            f"**[{hit.topic.title}]** {hit.fact}\n{_impact_line(hit, bundles)}"
-        )
+        lines = [f"**[{hit.topic.title}]** {hit.fact}"]
+        bias = _bias_line(hit)
+        if bias:
+            lines.append(bias)
+        lines.append(_impact_line(hit, bundles))
+        blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
 
