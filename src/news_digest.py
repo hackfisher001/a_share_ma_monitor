@@ -1,13 +1,18 @@
-"""Match headlines to topics, cluster duplicates, optionally ask DeepSeek."""
+"""Brief, sourced, deduplicated headlines for daily market reports."""
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Iterable
+from tempfile import NamedTemporaryFile
+from typing import Callable
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import requests
 
@@ -17,7 +22,7 @@ from src.news_topics import NewsTopic, NewsTopicsConfig, load_news_topics
 
 log = logging.getLogger("ma_monitor")
 
-_TOKEN_RE = re.compile(r"[a-z0-9\u4e00-\u9fff]+", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+", re.IGNORECASE)
 
 
 @dataclass
@@ -33,7 +38,15 @@ def _normalize(text: str) -> str:
 
 
 def _tokens(text: str) -> set[str]:
-    return {t for t in _TOKEN_RE.findall(_normalize(text)) if len(t) > 1}
+    # A full Chinese clause used to form a single token. Adjacent character
+    # pairs still overlap when two outlets add different lead-ins.
+    result = set()
+    for token in _TOKEN_RE.findall(_normalize(text)):
+        if not token.isascii():
+            result.update(token[i:i + 2] for i in range(len(token) - 1))
+        elif len(token) > 1:
+            result.add(token)
+    return result
 
 
 def jaccard(a: str, b: str) -> float:
@@ -117,68 +130,6 @@ def _default_fact(hit: TopicHit) -> str:
     return head
 
 
-def _code_key(market: str, code: str) -> str:
-    c = str(code).strip()
-    if any(ch.isalpha() for ch in c):
-        c = c.upper()
-    return f"{market}:{c}"
-
-
-def _bundle_map(bundles: Iterable[QuoteBundle]) -> dict[str, QuoteBundle]:
-    out: dict[str, QuoteBundle] = {}
-    for b in bundles:
-        out[_code_key(b.market, b.code)] = b
-        out[str(b.code).upper()] = b
-        out[str(b.code)] = b
-    return out
-
-
-def _day_change(bundle: QuoteBundle) -> float | None:
-    from src.perf import change_by_trading_days
-
-    return change_by_trading_days(bundle.hist, bundle.price, 1)
-
-
-def _impact_line(hit: TopicHit, bundles: list[QuoteBundle]) -> str:
-    """Measured same-day moves for linked symbols — not a causal forecast."""
-    index = _bundle_map(bundles)
-    parts: list[str] = []
-    moves: list[float] = []
-    for code in hit.topic.codes:
-        b = index.get(str(code).upper()) or index.get(str(code))
-        if b is None:
-            parts.append(code)
-            continue
-        chg = _day_change(b)
-        if chg is None:
-            parts.append(f"{b.name}({b.code})")
-        else:
-            parts.append(f"{b.name}({b.code}) {chg:+.2f}%")
-            moves.append(chg)
-    if not parts:
-        return "今日涨跌：—"
-    direction = ""
-    if moves:
-        up = sum(1 for m in moves if m > 0.15)
-        down = sum(1 for m in moves if m < -0.15)
-        if up and not down:
-            direction = "｜多数同向上涨"
-        elif down and not up:
-            direction = "｜多数同向下跌"
-        elif up and down:
-            direction = "｜涨跌分化"
-        else:
-            direction = "｜变动不大"
-    return "今日涨跌：" + "、".join(parts) + direction
-
-
-def _bias_line(hit: TopicHit) -> str | None:
-    bias = (hit.topic.bias or "").strip()
-    if not bias:
-        return None
-    return f"常识：{bias}"
-
-
 def polish_facts_with_deepseek(hits: list[TopicHit]) -> None:
     """Optional: rewrite each topic fact into one Chinese sentence. Mutates hits."""
     api_key = (os.getenv("DEEPSEEK_API_KEY") or "").strip()
@@ -221,8 +172,6 @@ def polish_facts_with_deepseek(hits: list[TopicHit]) -> None:
         )
         resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"]
-        import json
-
         text = content.strip()
         if text.startswith("```"):
             text = re.sub(r"^```(?:json)?\s*", "", text)
@@ -243,26 +192,230 @@ def polish_facts_with_deepseek(hits: list[TopicHit]) -> None:
         log.warning("DeepSeek 摘要失败，回退标题原文: %s", exc)
 
 
+# Require a named watchlist security in the headline. Generic topic links
+# (e.g. highway tolls, all chip suppliers or all AI spending) are too broad.
+_ALIASES = {
+    "NVDA": ("Nvidia",), "AAPL": ("Apple", "苹果公司"), "TSLA": ("Tesla",),
+    "GOOGL": ("Alphabet", "Google"), "MU": ("Micron",), "SNDK": ("SanDisk",),
+    "AMD": ("Advanced Micro Devices", "超威半导体"), "BTC-USD": ("Bitcoin", "BTC"),
+    "600036": ("招行",), "600941": ("中移动", "China Mobile"),
+    "601899": ("Zijin Mining",), "SPCX": ("SpaceX", "星链", "Starlink"),
+}
+# Apply the exclusions before broad event words like 上调 or 获批.
+_MUTED_NEWS = re.compile(
+    r"分红|派息|派现|派发.{0,8}(?:现金|股息|红利)|利润分配|权益分派|除权|除息|"
+    r"股息(?:调整|上调|下调|方案|派发)|(?:提高|上调|下调|削减|发放|宣派).{0,8}股息|每\s*\d+\s*股?派|"
+    r"申购|限购|(?:QDII|外汇|基金).{0,18}额度|"
+    r"\b(?:dividends?|ex[- ]dividend|(?:QDII|subscription|fund purchase)\s+(?:quotas?|limits?|caps?))\b",
+    re.I,
+)
+_EVENT = re.compile(
+    r"财报|净利|营收|业绩(预[告增减亏]|快报|指引)|回购|增发|并购|收购|"
+    r"重组|停牌|复牌|召回|获批|立案|处罚|制裁|禁令|出口管制|下调|上调|"
+    r"签署|签订|中标|减持|增持|交付量|投产|停产|"
+    r"\b(earnings|revenue|profit[s]?|quarterly results|buybacks?|"
+    r"raises|cuts|lowers|beats|misses|acquires|acquisition|merger|invests?|"
+    r"fined|recalls?|sues|sued|probe|approves?|approval|ban[s]?|sanctions|"
+    r"export (controls?|restrictions?)|deliveries|unveils|launches|signs)\b", re.I
+)
+_PREVIEW = re.compile(
+    r"[?？]|或将|有望|预计|(?:降息|加息)预期|传闻|怎么看|值得买|前瞻|传言|猜测|有可能|目标价|"
+    r"\b(could|might|would|should|may|rumou?rs?|preview|ahead of|to expect|"
+    r"expected to|price target|forecast for|will|if)\b|^analysts?\b", re.I
+)
+_RATE_DECISION = re.compile(
+    r"(?:美联储|FOMC)(?:宣布|决定|如期|再次|意外|正式|连续第.次)*"
+    r"(?:加息|降息|维持(?:基准)?利率|利率不变)|"
+    r"\b(?:Fed|Federal Reserve|FOMC)\s+(?:cuts|raises|hikes|holds|keeps|leaves) "
+    r"(?:its |key |benchmark |interest )*rates?\b", re.I
+)
+_SOURCES = {
+    "cnbc": "CNBC", "wsj": "WSJ", "marketwatch": "MarketWatch",
+    "chinanews": "中新网", "people": "人民网",
+}
+_CST = timezone(timedelta(hours=8))
+_HISTORY = Path("data/news_sent.json")
+
+
+def _mentions(title: str, term: str) -> bool:
+    if not term:
+        return False
+    if term.isascii():
+        return bool(re.search(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", title, re.I))
+    return term in title
+
+
+def _relevant_topic(item: NewsItem, bundles: list[QuoteBundle], cfg: NewsTopicsConfig) -> NewsTopic | None:
+    title = item.title
+    if _MUTED_NEWS.search(title) or _PREVIEW.search(title):
+        return None
+    if _RATE_DECISION.search(title):
+        codes = {b.code for b in bundles}
+        return next((t for t in cfg.topics if t.id == "fed_rates" and codes.intersection(t.codes)), None)
+    if not _EVENT.search(title):
+        return None
+    for b in bundles:
+        names = (b.code, b.name, *_ALIASES.get(b.code, ()))
+        if not any(_mentions(title, name) for name in names):
+            continue
+        topics = [t for t in cfg.topics if b.code in t.codes]
+        if any(_mentions(title, ex) for t in topics for ex in t.exclude):
+            continue
+        # A named company's earnings can matter even if the original
+        # topic list only contains macro and sector-wide phrases.
+        return NewsTopic(b.code, b.name, names, (b.code,))
+    return None
+
+
+def _article_key(url: str) -> str:
+    """Allow only regular HTTP(S) links. Ignore trackers, keep article IDs."""
+    if not url or len(url) > 600 or re.search(r"[\s<>\[\]\\]", url):
+        return ""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname or parts.username:
+            return ""
+        query = sorted(
+            (k, v) for k, v in parse_qsl(parts.query)
+            if not k.lower().startswith("utm_")
+            and k.lower() not in {"fbclid", "gclid", "mod", "ref_src"}
+        )
+        return parts.hostname.removeprefix("www.") + parts.path.rstrip("/") + "?" + urlencode(query)
+    except ValueError:
+        return ""
+
+
+def _decision(title: str) -> str:
+    if re.search(r"\bcuts\b|降息", title, re.I):
+        return "cut"
+    if re.search(r"\b(?:raises|hikes)\b|加息", title, re.I):
+        return "hike"
+    return "hold"
+
+
+def _already_seen(candidate: dict, rows: list[dict], threshold: float) -> bool:
+    title = candidate["title"]
+    for row in rows:
+        other = row["title"]
+        if candidate["key"] == row["key"] or _normalize(title) == _normalize(other):
+            return True
+        if candidate["topic"] == row.get("topic") == "fed_rates":
+            # A single policy decision is often reported in both languages.
+            if (candidate["sent"] - float(row["sent"]) < 2 * 86400
+                    and _decision(title) == _decision(other)):
+                return True
+            continue
+        if candidate["topic"] != row.get("topic"):
+            continue
+        # Revised numbers may be a material update. Don't suppress these just
+        # because two otherwise identical headlines use the same wording.
+        if re.findall(r"\d+(?:\.\d+)?", title) != re.findall(r"\d+(?:\.\d+)?", other):
+            continue
+        if jaccard(title, other) >= threshold or SequenceMatcher(
+            None, _normalize(title), _normalize(other)
+        ).ratio() >= 0.83:
+            return True
+    return False
+
+
+def _read_recent(path: Path, now: datetime) -> list[dict]:
+    cutoff = (now - timedelta(days=14)).timestamp()
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+        return [r for r in rows if isinstance(r, dict) and isinstance(r.get("title"), str)
+                and isinstance(r.get("key"), str) and float(r.get("sent", 0)) >= cutoff]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, TypeError) as exc:
+        log.warning("读取新闻去重记录失败: %s", exc)
+        return []
+
+
+def _plain(text: str) -> str:
+    # Feed text must not inject mentions or arbitrary Markdown links.
+    return re.sub(r"[\[\]<>*_`\\]", "", " ".join(text.split()))
+
+
 def build_news_markdown(
     hits: list[TopicHit],
     bundles: list[QuoteBundle],
     *,
     heading: str = "相关要闻",
 ) -> str | None:
-    if not hits:
-        return None
-    blocks = [
-        f"**{heading}**（按持仓话题筛选，最多 {len(hits)} 条；"
-        "常识=教科书传导，今日涨跌=实测，二者可能不一致）"
-    ]
+    lines = []
     for hit in hits:
-        lines = [f"**[{hit.topic.title}]** {hit.fact}"]
-        bias = _bias_line(hit)
-        if bias:
-            lines.append(bias)
-        lines.append(_impact_line(hit, bundles))
-        blocks.append("\n".join(lines))
-    return "\n\n".join(blocks)
+        if not hit.items:
+            continue
+        article = hit.items[0]
+        if not article.published or not _article_key(article.link):
+            continue
+        fact = _plain(hit.fact or article.title)
+        if len(fact) > 140:
+            fact = fact[:139] + "…"
+        source = _SOURCES.get(article.source.split("_")[0], _plain(article.source) or "原文")
+        link = article.link.replace("(", "%28").replace(")", "%29")
+        stamp = article.published.astimezone(_CST).strftime("%m-%d %H:%M")
+        lines.append(f"- {fact}　[{source} · {stamp}]({link})")
+    return f"**{heading}**\n" + "\n".join(lines) if lines else None
+
+
+def _noop() -> None:
+    pass
+
+
+def prepare_news_digest(
+    bundles: list[QuoteBundle],
+    *,
+    kind: str = "daily",
+    topics_path: Path | None = None,
+    use_llm: bool = False,
+) -> tuple[str | None, Callable[[], None]]:
+    """Return daily headlines and a callback to persist only after successful delivery."""
+    if kind != "daily" or not bundles:
+        return None, _noop
+    cfg = load_news_topics(topics_path or Path("news_topics.yaml"))
+    if not cfg.enabled or not cfg.topics or not cfg.sources:
+        return None, _noop
+    hours = min(cfg.lookback_hours, 36)
+    items = fetch_all_sources(cfg.sources, lookback_hours=hours)
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=hours)
+    recent = _read_recent(_HISTORY, now)
+    fresh = [i for i in items if i.published and i.published.tzinfo and cutoff <= i.published <= now]
+    hits: list[TopicHit] = []
+    additions: list[dict] = []
+    for item in sorted(fresh, key=lambda i: i.published, reverse=True):
+        key = _article_key(item.link)
+        topic = _relevant_topic(item, bundles, cfg)
+        if not key or not topic:
+            continue
+        candidate = {
+            "key": key, "title": item.title, "topic": topic.id, "sent": now.timestamp(),
+        }
+        if _already_seen(candidate, recent + additions, cfg.cluster_jaccard):
+            continue
+        additions.append(candidate)
+        hits.append(TopicHit(topic, [item], fact=item.title))
+        if len(hits) >= min(cfg.max_topics, 2):
+            break
+    if not hits:
+        return None, _noop
+    if use_llm:
+        polish_facts_with_deepseek(hits)
+
+    def mark_sent() -> None:
+        try:
+            rows = _read_recent(_HISTORY, now)
+            rows.extend(r for r in additions if r not in rows)
+            _HISTORY.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile("w", dir=_HISTORY.parent, encoding="utf-8", delete=False) as f:
+                json.dump(rows[-128:], f, ensure_ascii=False)
+            Path(f.name).replace(_HISTORY)
+        except OSError as exc:
+            # News persistence must not make the caller resend the whole report.
+            log.warning("新闻去重记录写入失败: %s", exc)
+
+    return build_news_markdown(hits, bundles), mark_sent
 
 
 def run_news_digest(
@@ -272,34 +425,5 @@ def run_news_digest(
     topics_path: Path | None = None,
     use_llm: bool = True,
 ) -> str | None:
-    """Fetch → match → cluster → optional DeepSeek → markdown for Feishu card."""
-    path = topics_path or Path("news_topics.yaml")
-    config = load_news_topics(path)
-    if not config.enabled or not config.topics or not config.sources:
-        return None
-
-    lookback = config.lookback_hours
-    if kind == "weekly":
-        lookback = max(lookback, 24 * 7)
-    elif kind == "monthly":
-        lookback = max(lookback, 24 * 14)
-
-    items = fetch_all_sources(config.sources, lookback_hours=lookback)
-    if not items:
-        log.info("相关要闻：未拉到可用新闻（信源失败或窗口内无条目）")
-        return None
-
-    hits = match_topics(items, config)
-    if not hits:
-        log.info("相关要闻：%d 条新闻均未命中话题", len(items))
-        return None
-
-    if use_llm:
-        polish_facts_with_deepseek(hits)
-
-    heading = {
-        "daily": "相关要闻 · 日报",
-        "weekly": "相关要闻 · 周报",
-        "monthly": "相关要闻 · 月报",
-    }.get(kind, "相关要闻")
-    return build_news_markdown(hits, bundles, heading=heading)
+    """Compatibility renderer. Only the caller can confirm actual delivery."""
+    return prepare_news_digest(bundles, kind=kind, topics_path=topics_path, use_llm=use_llm)[0]

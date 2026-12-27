@@ -11,6 +11,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+from src.premium_rank import RANK_NOTE
+
 TableSpec = dict[str, Any]
 _PX_RE = re.compile(r"^(\d+)px$")
 
@@ -149,10 +151,100 @@ def render_sparkline_card_png(
     return buf.getvalue()
 
 
+def _render_morning_table(spec: TableSpec, scale: int) -> bytes:
+    """Group each fund's reference premium with its two historical percentiles."""
+    from src import premium_plot
+
+    ink, muted, blue = "#102847", "#50647C", "#1D57C8"
+    high, low = "#CE304C", "#007B75"
+    columns = {col["name"] for col in spec.get("columns") or []}
+    if not {"name", "premium", "rank20", "rank40"} <= columns:
+        raise ValueError("场内 ETF 行情表需要基金、参考溢价、20日和40日分位")
+    rows = spec.get("rows") or []
+    curves = spec.get("curves")
+    plots = []
+    if curves is not None:
+        plots = [premium_plot.plot_data(curves[i] if i < len(curves) else None) for i in range(len(rows))]
+    title = str(spec.get("title") or "").strip() or ("场内 ETF · 溢价对比" if plots else "场内 ETF · 参考溢价")
+    title_h, row_h, footer_h = 96, 256, 76
+    width, height = 1080, title_h + row_h * len(rows) + footer_h
+    height += sum(premium_plot.HEIGHT if plot else premium_plot.EMPTY_HEIGHT for plot in plots)
+    image = Image.new("RGB", (width * scale, height * scale), "white")
+    draw = ImageDraw.Draw(image)
+
+    def label(value, span, center, size, color, *, right=False, bold=False, centered=False):
+        left, end = span
+        room = (end - left) * scale
+        stroke = scale if bold else 0
+        pixels = size * scale
+        # Align by the visible glyphs, since CJK and numeric font metrics differ.
+        while True:
+            font = _load_font(pixels)
+            box = draw.textbbox((0, 0), value, font=font, stroke_width=stroke)
+            length = box[2] - box[0]
+            if length <= room or pixels <= 1:
+                break
+            pixels = max(1, int(pixels * room / length))
+        x = end * scale - box[2] if right else left * scale - box[0]
+        if centered:
+            x = round(((left + end) * scale - box[0] - box[2]) / 2)
+        y = center * scale - (box[1] + box[3]) // 2
+        draw.text((x, y), value, font=font, fill=color, stroke_width=stroke, stroke_fill=color)
+
+    def premium_rank(period, left, center, value):
+        # The data source supplies the classification. Never infer a rank from an incomplete window.
+        color, background = muted, "#F2F5F9"
+        for band, tone, tint in (("偏高", high, "#FFF1F3"), ("偏低", low, "#EAF7F5"),
+                                 ("适中", blue, "#EEF3FB")):
+            if value.endswith(band):
+                color, background = tone, tint
+                break
+        draw.rounded_rectangle(
+            (left * scale, (center - 38) * scale, (left + 492) * scale, (center + 38) * scale),
+            radius=14 * scale, fill=background,
+        )
+        label(f"{period}日", (left + 20, left + 112), center, 34, ink)
+        label(value, (left + 136, left + 474), center, 36, color, bold=color != muted)
+
+    draw.rounded_rectangle((30 * scale, 27 * scale, 40 * scale, 69 * scale),
+                           radius=5 * scale, fill=blue)
+    label(title, (58, 822), title_h // 2, 42, ink, bold=True)
+    label("北京时间", (850, 1044), title_h // 2, 32, muted, right=True)
+
+    y = title_h
+    for i, row in enumerate(rows):
+        draw.line((36 * scale, y * scale, 1044 * scale, y * scale), fill="#D8E1EE", width=2 * scale)
+        name, _, detail = _cell_text(row.get("name")).partition("\n")
+        label(name, (36, 492 if plots else 610), y + 53, 46, ink, bold=True)
+        label(" ".join(detail.split()) or "—", (36, 492 if plots else 610), y + 111, 35, muted)
+        premium = _cell_text(row.get("premium")).splitlines()[0]
+        missing = premium in ("待更新", "未更新", "—")
+        if plots:
+            label("参考溢价", (510, 686), y + 81, 35, muted, right=True)
+        label(premium, (706 if plots else 636, 1044), y + 81, 44 if missing else 68,
+              muted if missing else ink, right=True, bold=not missing)
+        for period, left in ((20, 36), (40, 552)):
+            premium_rank(period, left, y + 194, _cell_text(row.get(f"rank{period}")))
+        y += row_h
+        if plots:
+            premium_plot.draw_plot(draw, y, scale, label, plots[i])
+            y += premium_plot.HEIGHT if plots[i] else premium_plot.EMPTY_HEIGHT
+
+    bottom = height - footer_h
+    draw.line((36 * scale, bottom * scale, 1044 * scale, bottom * scale), fill="#D8E1EE", width=2 * scale)
+    label(RANK_NOTE, (36, 1044), bottom + footer_h // 2, 31, muted)
+
+    output = io.BytesIO()
+    image.resize((width, height), Image.Resampling.LANCZOS).save(output, format="PNG")
+    return output.getvalue()
+
+
 def render_table_png(spec: TableSpec, *, scale: int = 2) -> bytes:
     """
     Render one table spec to PNG bytes (Retina-ish scale for mobile clarity).
     """
+    if spec.get("kind") == "nasdaq_morning":
+        return _render_morning_table(spec, scale)
     cols = list(spec.get("columns") or [])
     rows = list(spec.get("rows") or [])
     title = str(spec.get("title") or "").strip()

@@ -44,7 +44,9 @@ def test_near_nav_is_not_flagged():
 
 def test_warning_only_when_rich_vs_own_history():
     """159509's median premium is ~17%; a flat 10%/20% cutoff would always fire."""
-    baseline = PremiumBaseline(median_pct=17.3, p90_pct=23.0, samples=250)
+    baseline = PremiumBaseline(
+        median_pct=17.3, p90_pct=23.0, samples=250, p25_pct=15.0
+    )
 
     normal = parse_eastmoney_etf_row(
         {"代码": "159509", "名称": "纳指科技", "最新价": 2.35, "IOPV实时估值": 2.0},

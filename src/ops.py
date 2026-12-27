@@ -1,10 +1,4 @@
-"""Operational safety net: state snapshots and a liveness heartbeat.
-
-Silence from this system is ambiguous — it looks the same whether nothing
-happened or the host died. The heartbeat removes that ambiguity by speaking
-once a day regardless, and the snapshots make the sleeve/trade ledger
-survivable, since they are the only records that cannot be re-derived.
-"""
+"""Keep backups, alert only when an incident opens or recovers."""
 
 from __future__ import annotations
 
@@ -13,6 +7,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from src.state import AlertState
+from src.market_days import beijing_now, read_snapshot, write_snapshot
 
 SNAPSHOT_KEEP_DAYS = 30
 STALE_SCAN_HOURS = 24
@@ -73,6 +68,9 @@ def heartbeat_markdown(
     errors = int(health.get("errors") or 0)
     checked = int(health.get("checked") or 0)
     mostly_blind = errors > 0 and (checked <= 0 or errors / checked >= ERROR_RATIO_ALARM)
+    # Last Saturday scan runs at 03:30. Next scan is Monday morning.
+    if now.weekday() == 6 and last_at.date() == now.date() - timedelta(days=1):
+        stale_hours += 24
     healthy = age_h <= stale_hours and not mostly_blind
 
     if age_h > stale_hours:
@@ -88,7 +86,28 @@ def heartbeat_markdown(
         f"{head}\n"
         f"最近一次：{last_at:%Y-%m-%d %H:%M}（{age_h:.1f} 小时前）\n"
         f"覆盖 {checked} 只，失败 {errors} 只，当次提醒 {int(health.get('alerts') or 0)} 条\n"
-        f"待确认动作 {pending_count} 条\n"
-        "收不到这条消息，就说明监控本身挂了。",
+        f"待确认动作 {pending_count} 条",
         healthy,
     )
+
+
+def notify_transition(data_dir: Path, key: str, label: str, *, healthy: bool, detail: str,
+                      send, threshold: int = 1, dry_run: bool = False) -> bool:
+    """Send one incident and one recovery. Retry any unacknowledged transition."""
+    if dry_run:
+        return False
+    path = data_dir / ("health_" + key + ".json")
+    old = read_snapshot(path)
+    count = 0 if healthy else int(old.get("failures", 0)) + 1
+    open_alert = old.get("notified", False)
+    new = {"checked_at": beijing_now().isoformat(timespec="seconds"), "failures": count,
+           "detail": detail, "notified": open_alert}
+    write_snapshot(path, new)
+    if (healthy and open_alert) or (not healthy and count >= threshold and not open_alert):
+        title = label + ("已恢复" if healthy else "异常")
+        prefix = "" if healthy or threshold == 1 else f"连续 {count} 次检查未通过。\n"
+        send(title=title, markdown=prefix + detail, prefer_images=False)
+        new["notified"] = not healthy
+        write_snapshot(path, new)
+        return True
+    return False

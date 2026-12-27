@@ -23,9 +23,12 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Callable
 
 log = logging.getLogger(__name__)
 
@@ -119,7 +122,7 @@ def _to_float(raw: object) -> float | None:
         value = float(str(raw).strip())
     except (TypeError, ValueError):
         return None
-    if value != value:  # NaN
+    if not math.isfinite(value):
         return None
     return value
 
@@ -195,24 +198,30 @@ def build_profile(
     )
 
 
-def _cache_read(path: Path, code: str) -> list[DividendPayment] | None:
+def _cache_read(
+    path: Path, code: str, *, max_age_days: int | None = CACHE_TTL_DAYS,
+) -> list[DividendPayment] | None:
     if not path.exists():
         return None
     try:
         blob = json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
-    entry = (blob or {}).get(code)
-    if not entry:
+    entry = blob.get(code) if isinstance(blob, dict) else None
+    if not isinstance(entry, dict) or not isinstance(entry.get("payments"), list):
         return None
     fetched = _to_date(entry.get("fetched_at"))
-    if fetched is None or (date.today() - fetched).days > CACHE_TTL_DAYS:
+    if fetched is None or fetched > date.today():
+        return None
+    if max_age_days is not None and (date.today() - fetched).days > max_age_days:
         return None
     out = []
-    for item in entry.get("payments") or []:
+    for item in entry["payments"]:
+        if not isinstance(item, dict):
+            continue
         period_end = _to_date(item.get("period_end"))
         per_share = _to_float(item.get("per_share"))
-        if period_end and per_share:
+        if period_end and per_share and per_share > 0:
             out.append(
                 DividendPayment(
                     period_end=period_end,
@@ -228,8 +237,10 @@ def _cache_write(path: Path, code: str, payments: list[DividendPayment]) -> None
     blob: dict = {}
     if path.exists():
         try:
-            blob = json.loads(path.read_text(encoding="utf-8")) or {}
-        except (json.JSONDecodeError, OSError):
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                blob = existing
+        except json.JSONDecodeError:
             blob = {}
     blob[code] = {
         "fetched_at": date.today().isoformat(),
@@ -244,7 +255,9 @@ def _cache_write(path: Path, code: str, payments: list[DividendPayment]) -> None
         ],
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(blob, ensure_ascii=False, indent=1), encoding="utf-8")
+    with NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as f:
+        json.dump(blob, f, ensure_ascii=False, indent=1)
+    Path(f.name).replace(path)
 
 
 def fetch_dividends(code: str, *, cache_path: Path | None = None) -> list[DividendPayment]:
@@ -268,6 +281,116 @@ def fetch_dividends(code: str, *, cache_path: Path | None = None) -> list[Divide
 
 def load_profile(code: str, *, cache_path: Path | None = None) -> DividendProfile:
     return build_profile(code, fetch_dividends(code, cache_path=cache_path))
+
+
+def _plan_update(
+    current: DividendPayment, prior: DividendPayment | None,
+) -> str:
+    """Compare the same reporting period, not this interim with last year's final."""
+    amount = f"{current.per_share:.6f}".rstrip("0").rstrip(".")
+    if prior is None:
+        return f"新增每股 {amount} 元，除息日{current.ex_date or '待定'}"
+    parts = []
+    if round(current.per_share, 6) != round(prior.per_share, 6):
+        old = f"{prior.per_share:.6f}".rstrip("0").rstrip(".")
+        parts.append(f"每股 {old} → {amount} 元")
+    if current.ex_date and current.ex_date != prior.ex_date:
+        if prior.ex_date:
+            parts.append(f"除息日 {prior.ex_date} → {current.ex_date}")
+        else:
+            parts.append(f"除息日公布 {current.ex_date}")
+    return "，".join(parts)
+
+
+def _daily_plans(
+    code: str, cache: Path, previous: dict[date, DividendPayment],
+) -> dict[date, DividendPayment]:
+    # The seven-day cache is adequate for a weekly yield but can hide new
+    # announcements. Only today's observations count for the daily report.
+    cached = _cache_read(cache, code, max_age_days=0)
+    payments = cached or fetch_dividends(code)
+    current: dict[date, DividendPayment] = {}
+    for p in payments:
+        if p.per_share <= 0 or not math.isfinite(p.per_share) or p.period_end > date.today():
+            continue
+        if p.ex_date and p.ex_date < p.period_end:
+            continue
+        existing = current.get(p.period_end)
+        if existing and (existing.per_share != p.per_share or existing.ex_date != p.ex_date):
+            log.warning("分红方案 %s 同一报告期有冲突，保留原记录", code)
+            return {}
+        current[p.period_end] = p
+    if not current or (previous and max(current) < max(previous)):
+        log.warning("分红方案 %s 数据为空或回退，保留原记录", code)
+        return {}
+
+    # Dropped rows, or a temporarily blank ex-date, are not cancellations.
+    # Preserve the historical installments used for complete-year yields.
+    history = previous.copy()
+    for observed in (_cache_read(cache, code, max_age_days=None) or []):
+        old = previous.get(observed.period_end)
+        if not (old and old.ex_date and not observed.ex_date):
+            history[observed.period_end] = observed
+    for period, p in current.items():
+        old = history.get(period)
+        if old and old.ex_date and not p.ex_date:
+            current[period] = replace(p, ex_date=old.ex_date)
+    if not cached:
+        history.update(current)
+        _cache_write(cache, code, [history[d] for d in sorted(history)])
+    return current
+
+
+def prepare_dividend_changes(
+    stocks: list[dict], data_dir: Path,
+) -> tuple[str, Callable[[], None]]:
+    """Build the daily section. Call mark_sent even on a quiet first report."""
+    cache = data_dir / "dividends.json"
+    baseline = data_dir / "dividend_plans.json"
+    pending: dict[str, list[DividendPayment]] = {}
+    lines = []
+    for stock in stocks:
+        if not stock.get("income") or str(stock.get("market") or "cn").lower() != "cn":
+            continue
+        code = str(stock.get("code") or "").strip().zfill(6)
+        if not code.isdigit() or len(code) != 6 or code == "000000" or code in pending:
+            continue
+        try:
+            previous = {
+                p.period_end: p for p in (_cache_read(baseline, code, max_age_days=None) or [])
+            }
+            current = _daily_plans(code, cache, previous)
+        except Exception as exc:
+            log.warning("跳过分红方案 %s: %s", code, exc)
+            continue
+        if not current:
+            continue
+        # First good observation of each ticker is a silent baseline.
+        if previous:
+            for period, payment in sorted(current.items()):
+                prior = previous.get(period)
+                if prior is None and period <= max(previous):
+                    continue  # Historical backfill, not a new plan.
+                if payment.ex_date and payment.ex_date < date.today():
+                    continue  # Never replay completed historical distributions.
+                change = _plan_update(payment, prior)
+                if change:
+                    name = stock.get("name") or code
+                    url = f"https://data.eastmoney.com/yjfp/detail/{code}.html"
+                    lines.append(f"- [{name}]({url})　{period} 报告期　{change}")
+        merged = {**previous, **current}
+        if merged != previous:
+            pending[code] = [merged[d] for d in sorted(merged)]
+
+    def mark_sent() -> None:
+        for code, payments in pending.items():
+            try:
+                _cache_write(baseline, code, payments)
+            except OSError as exc:
+                log.warning("保存分红方案 %s 失败: %s", code, exc)
+
+    markdown = "**收息仓 · 分红方案变化**\n" + "\n".join(lines) if lines else ""
+    return markdown, mark_sent
 
 
 def income_markdown(rows: list[tuple[str, str, DividendProfile, float]]) -> str:

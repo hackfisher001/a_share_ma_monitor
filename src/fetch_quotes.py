@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -12,6 +13,8 @@ import pandas as pd
 import requests
 
 from src.signals import HIGH_WINDOW, QuoteSnapshot
+
+log = logging.getLogger("ma_monitor")
 
 
 def _normalize_cn(code: str) -> str:
@@ -510,10 +513,17 @@ def attach_live_close(
     out = hist.copy()
     last = pd.Timestamp(out.iloc[-1]["date"]).normalize()
     current = pd.Timestamp(session).normalize()
-    if last >= current:
+    if last > current:
+        return out.reset_index(drop=True)
+    if last == current:
         out.iat[-1, out.columns.get_loc("close")] = float(price)
         return out.reset_index(drop=True)
     row = {col: out.iloc[-1][col] for col in out.columns}
+    # A live quote only has a last price. Do not copy yesterday's
+    # volume/turnover into a new session that has no daily bar yet.
+    for field in ("volume", "turnover", "amount"):
+        if field in row:
+            row[field] = float("nan")
     row["date"] = current
     row["close"] = float(price)
     return pd.concat([out, pd.DataFrame([row])], ignore_index=True)
@@ -542,6 +552,9 @@ def build_bundle(code: str, name: str = "", market: str = "cn") -> QuoteBundle:
         raise ValueError(f"{display} 日线不足 30 根（当前 {len(hist)}）")
 
     session = _session_date(market)
+    if spot and spot.as_of and spot.as_of < pd.Timestamp(hist.iloc[-1]["date"]).date():
+        log.warning("%s 实时报价早于最新日线，沿用日线收盘价", display)
+        spot = None
     if spot is not None:
         session = spot.as_of or session
         hist = attach_live_close(hist, spot.price, session)

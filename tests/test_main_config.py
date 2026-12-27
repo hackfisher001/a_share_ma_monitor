@@ -118,3 +118,14 @@ def test_disabling_swing_t_restores_the_shallow_band():
     config = _config((5, 10, 15, 20, 30), t_enabled=False)
 
     assert drawdown_levels_for({"swing_t": True}, config) == (5, 10, 15, 20, 30)
+
+
+@pytest.mark.parametrize("args", [["--report", "monthly"], ["--report", "weekly"], ["--fx-quota"]])
+def test_retired_commands_cannot_send_or_start_scan(monkeypatch, args):
+    import src.main as main
+    monkeypatch.setattr("sys.argv", ["monitor", *args])
+    monkeypatch.setattr(main, "send_alert", lambda **kw: pytest.fail("unexpected send"))
+    monkeypatch.setattr(main, "run_ma_scan", lambda *a, **kw: pytest.fail("unexpected scan"))
+    with pytest.raises(SystemExit) as exc:
+        main.main()
+    assert exc.value.code == 2

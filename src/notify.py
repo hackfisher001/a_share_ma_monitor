@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 from typing import Any
 
 import requests
+
+from src.premium_rank import RANK_NOTE
 
 log = logging.getLogger(__name__)
 
@@ -18,19 +21,28 @@ _DISCLAIMER = "仅供个人提醒，不构成投资建议"
 _WIDTH_PX_RE = re.compile(r"^(\d+)px$")
 
 
+# Custom bots cap the entire HTTP request body at 20 KB.
+_FEISHU_LIMIT = 20_000
+
+
+def _json_bytes(payload: dict) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
 def _post_json(url: str, payload: dict, timeout: float = 15.0) -> None:
-    resp = requests.post(url, json=payload, timeout=timeout)
+    resp = requests.post(
+        url, data=_json_bytes(payload), headers={"Content-Type": "application/json"}, timeout=timeout
+    )
     resp.raise_for_status()
     data = resp.json() if resp.content else {}
     # WeCom/DingTalk: errcode; Feishu custom bot: StatusCode / code
-    errcode = data.get("errcode", data.get("StatusCode", data.get("code", 0)))
-    if errcode not in (0, "0", None):
+    if not isinstance(data, dict) or not any(k in data for k in ("errcode", "StatusCode", "code")):
+        raise ValueError("Webhook 未返回发送结果")
+    if any(data[k] not in (0, "0") for k in ("errcode", "StatusCode", "code") if k in data):
         raise RuntimeError(f"Webhook 返回错误: {data}")
 
 
 def _header_template(title: str) -> str:
-    if "周报" in title or "月报" in title:
-        return "purple"
     if "日报" in title or "板块" in title:
         return "blue"
     if "超过" in title or "30%" in title or "40%" in title or "50%" in title:
@@ -98,11 +110,13 @@ def _mobile_stack_table(spec: TableSpec) -> str:
     """Phone-friendly vertical blocks when image upload is unavailable."""
     cols = spec["columns"]
     keys = [c["name"] for c in cols]
+    with_ranks = spec.get("kind") == "nasdaq_morning" and "rank20" in keys
     labels = {c["name"]: (c.get("display_name") or c["name"]) for c in cols}
     lines: list[str] = []
     if spec.get("title"):
         lines.append(f"**{spec['title']}**")
-    for row in spec.get("rows") or []:
+    curves = spec.get("curves") or []
+    for i, row in enumerate(spec.get("rows") or []):
         name = _strip_md(str(row.get("name", "")))
         code = _strip_md(str(row.get("code", "")))
         head = f"**{name}**" if name else "**—"
@@ -121,11 +135,17 @@ def _mobile_stack_table(spec: TableSpec) -> str:
             parts.append(f"{labels[k]} {val}")
         if parts:
             # Two short lines keep phones readable.
-            mid = (len(parts) + 1) // 2
+            mid = len(parts) - 2 if with_ranks and len(parts) >= 3 else (len(parts) + 1) // 2
             lines.append(" · ".join(parts[:mid]))
             if parts[mid:]:
-                lines.append(" · ".join(parts[mid:]))
+                lines.append((" ｜ " if with_ranks else " · ").join(parts[mid:]))
+        if with_ranks and i < len(curves):
+            from src.premium_curve import curve_summary
+
+            lines.append(curve_summary(curves[i]))
         lines.append("")
+    if with_ranks:
+        lines.append(RANK_NOTE)
     return "\n".join(lines).rstrip()
 
 
@@ -170,6 +190,9 @@ def send_feishu(
     markdown: str | None = None,
     image_keys: list[str] | None = None,
     prefer_images: bool = True,
+    footer_markdown: str | None = None,
+    chart_png: bytes | None = None,
+    chart_after_tables: bool = False,
 ) -> None:
     """
     Send Feishu interactive card.
@@ -181,87 +204,95 @@ def send_feishu(
     if not url:
         raise ValueError("未配置 FEISHU_WEBHOOK_URL")
 
-    template = _header_template(title)
+    header = {
+        "title": {"tag": "plain_text", "content": title[:50]},
+        "template": _header_template(title),
+    }
     body_md = (markdown if markdown is not None else text) or ""
-    if len(body_md) > 4500:
-        body_md = body_md[:4400] + "\n\n…（内容过长已截断）"
-
     tables = tables or []
     keys = list(image_keys or [])
     if prefer_images and not keys and tables:
         keys = _try_upload_table_images(tables)
+    if tables and len(keys) != len(tables):
+        keys = []
 
-    elements: list[dict[str, Any]] = []
-    if body_md.strip():
-        elements.append({"tag": "markdown", "content": body_md})
-
-    if keys:
-        for i, key in enumerate(keys):
-            alt = "行情表"
-            if i < len(tables) and tables[i].get("title"):
-                alt = str(tables[i]["title"])
-            elements.append(_img_element(key, alt=alt if tables else "近一年走势"))
-    elif tables:
-        # Avoid native Feishu tables — cramped on mobile, truncated on desktop.
-        stack = "\n\n".join(_mobile_stack_table(t) for t in tables)
-        elements.append({"tag": "markdown", "content": stack})
-
-    elements.append(
-        {"tag": "markdown", "content": f"<font color='grey'>{_DISCLAIMER}</font>"}
-    )
-
-    card_v2: dict[str, Any] = {
-        "msg_type": "interactive",
-        "card": {
-            "schema": "2.0",
-            "header": {
-                "title": {"tag": "plain_text", "content": title[:50]},
-                "template": template,
-            },
-            "body": {"elements": elements},
-        },
-    }
-
-    legacy_parts = []
-    if body_md.strip():
-        legacy_parts.append(body_md)
-    if not keys:
-        for spec in tables:
-            legacy_parts.append(_mobile_stack_table(spec))
-    elif tables:
-        legacy_parts.append("（本条含行情表图片，请在飞书客户端查看）")
-    legacy_parts.append(_DISCLAIMER)
-    legacy_body = "\n\n".join(legacy_parts) or title
-    if len(legacy_body) > 4500:
-        legacy_body = legacy_body[:4400] + "\n\n…（内容过长已截断）"
-    card_v1: dict[str, Any] = {
-        "msg_type": "interactive",
-        "card": {
-            "header": {
-                "title": {"tag": "plain_text", "content": title[:50]},
-                "template": template,
-            },
-            "elements": [
-                {
-                    "tag": "div",
-                    "text": {"tag": "lark_md", "content": legacy_body},
-                },
-            ],
-        },
-    }
-
-    try:
-        _post_json(url, card_v2)
-    except Exception as exc:
-        log.warning("飞书 Card 2.0 发送失败，回退旧版卡片: %s", exc)
+    # An explicitly supplied chart is independent of the table image keys.
+    # Upload once, outside the card size check and compatibility fallbacks.
+    chart_key = None
+    if chart_png:
         try:
-            _post_json(url, card_v1)
-        except Exception as exc2:
-            log.warning("飞书 Card 1.0 发送失败，回退纯文本: %s", exc2)
-            _post_json(
-                url,
-                {"msg_type": "text", "content": {"text": f"{title}\n{legacy_body}"}},
-            )
+            from src.feishu_media import feishu_app_configured, upload_image_png
+
+            if feishu_app_configured():
+                chart_key = upload_image_png(chart_png)
+        except Exception as exc:
+            log.warning("纳指100走势图上传失败 (%s)", type(exc).__name__)
+
+    # Legacy cards and text always need the actual rows, even if images were
+    # uploaded successfully. Only reduce columns when the whole card is too big.
+    def build_card(style: str, compact: bool) -> dict:
+        blocks = [body_md] if body_md.strip() else []
+        if style != "v2" or not keys:
+            for spec in tables:
+                columns = [
+                    c for c in spec["columns"]
+                    if c.get("data_type") != "sparkline" and (
+                        not compact or spec.get("kind") == "nasdaq_morning"
+                        or c["name"] in {"name", "code", "price", "recent"}
+                    )
+                ]
+                blocks.append(_mobile_stack_table({**spec, "columns": columns}))
+        if style == "v2":
+            elements = [{"tag": "markdown", "content": block} for block in blocks]
+            for i, key in enumerate(keys):
+                alt = str(tables[i].get("title") or "行情表") if tables else "近一年走势"
+                elements.append(_img_element(key, alt=alt))
+            if chart_key:
+                chart = _img_element(chart_key, alt="纳指100与250日年线、VIX 和 VXN 走势")
+                if chart_after_tables:
+                    elements.append(chart)
+                else:
+                    elements.insert(1 if body_md.strip() else 0, chart)
+            if footer_markdown:
+                elements.append({"tag": "markdown", "content": footer_markdown})
+            elements.append({"tag": "markdown", "content": f"<font color='grey'>{_DISCLAIMER}</font>"})
+            return {
+                "msg_type": "interactive",
+                "card": {"schema": "2.0", "header": header, "body": {"elements": elements}},
+            }
+        if footer_markdown:
+            blocks.append(footer_markdown)
+        blocks.append(_DISCLAIMER)
+        if style == "v1":
+            return {
+                "msg_type": "interactive",
+                "card": {
+                    "header": header,
+                    "elements": [
+                        {"tag": "div", "text": {"tag": "lark_md", "content": block}}
+                        for block in blocks
+                    ],
+                },
+            }
+        return {"msg_type": "text", "content": {"text": "\n\n".join([title, *blocks])}}
+
+    for style in ("v2", "v1", "text"):
+        payload = build_card(style, compact=False)
+        if len(_json_bytes(payload)) > _FEISHU_LIMIT:
+            payload = build_card(style, compact=True)
+        if len(_json_bytes(payload)) > _FEISHU_LIMIT:
+            if style == "text":
+                raise ValueError("飞书消息精简后仍超过 20 KB，未发送截断内容")
+            continue
+        try:
+            _post_json(url, payload)
+            return
+        except RuntimeError as exc:
+            # An explicit rejection is safe to retry. A timeout after delivery
+            # has unknown status and must not create a second copy of the card.
+            if style == "text":
+                raise
+            log.warning("飞书 %s 卡片被拒，尝试兼容格式: %s", style, exc)
 
 
 def send_wecom(text: str, webhook_url: str | None = None) -> None:
@@ -292,6 +323,9 @@ def send_alert(
     markdown: str | None = None,
     image_keys: list[str] | None = None,
     prefer_images: bool = True,
+    footer_markdown: str | None = None,
+    chart_png: bytes | None = None,
+    chart_after_tables: bool = False,
 ) -> str:
     """
     Send via first configured channel.
@@ -306,6 +340,9 @@ def send_alert(
             markdown=markdown,
             image_keys=image_keys,
             prefer_images=prefer_images,
+            footer_markdown=footer_markdown,
+            chart_png=chart_png,
+            chart_after_tables=chart_after_tables,
         )
         return "feishu"
     flat = markdown or text
@@ -313,6 +350,8 @@ def send_alert(
         flat = (flat + "\n\n" if flat else "") + "\n\n".join(
             _mobile_stack_table(t) for t in tables
         )
+    if footer_markdown:
+        flat += "\n\n" + footer_markdown
     if os.getenv("WECOM_WEBHOOK_URL", "").strip():
         send_wecom(flat)
         return "wecom"

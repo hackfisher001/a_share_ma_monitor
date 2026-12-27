@@ -84,6 +84,38 @@ recent_pullback: true
 recent_pullback_percentile: 10
 recent_pullback_cooldown_days: 7
 
+# 主仓专用提醒（纳指 + 黄金）。不受 action_only 静音：
+#   纳指：溢价分位 × 距一年高回撤 二维判断（价低溢价高也可小买）
+#   黄金：溢价常年≈0，改盯距近 20 日高点的浅回撤档
+core_sleeves:
+  enabled: true
+  nasdaq:
+    codes: ["159509", "159941"]
+    cooldown_days: 3
+    # 场内价距一年高 ≤ -10% 视为「价格偏低」
+    price_cheap_dd: 10.0
+  gold:
+    codes: ["518880"]
+    add_from_20d: [2.0, 4.0, 6.0]
+    reset_pct: 1.0
+
+# 近 N 日散户动作写进 A 股日报，不单独推飞书
+retail_dump:
+  enabled: true
+  lookback_days: 5
+  mean_dump_pct: -2.0
+  min_outflow_days: 3
+  mean_strong_dump_pct: -3.0
+  min_strong_outflow_days: 4
+  mean_buyish_pct: 1.5
+
+# 11:00 日报按此顺序展示，每两只一张图。仅在这里列出的基金不触发交易提醒。
+morning_etfs:
+  "159941": "广发纳指100ETF"
+  "513390": "博时纳指100ETF"
+  "159509": "景顺长城纳指科技ETF"
+  "513650": "南方标普500ETF"
+
 stocks:
   # —— A股个股 ——
   # 前五只是收息仓：主要收益来自分红，不做 T（见文件头第 2 条）
@@ -117,13 +149,16 @@ stocks:
     market: cn
     theme: stock
 
-  # —— 境内纳指科技 ETF ——
-  # 换成 159509（纳指科技）而非 159941（纳指宽基）：近一年涨得更多、波动也更大。
-  # 两者日收益相关约 0.90，只留一只。QDII 常有显著场内溢价（近期可到 20%+），
-  # 所以标 premium: true —— 盘中提醒和日报会带上溢价率，避免把「溢价回落」
-  # 误当成「净值变便宜」。
+  # —— 境内纳指 ETF（主仓）——
+  # 159509 = 纳指科技（波动大、溢价常年更高）；159941 = 纳指100 宽基（溢价通常低一截）。
+  # 两者日收益相关约 0.9，但溢价中枢差一倍以上，所以两只都盯溢价分位，加仓时选更便宜的通道。
   - code: "159509"
     name: "纳指科技ETF"
+    market: cn
+    theme: nasdaq_cn
+    premium: true
+  - code: "159941"
+    name: "纳指ETF广发"
     market: cn
     theme: nasdaq_cn
     premium: true
@@ -153,7 +188,7 @@ stocks:
     market: cn
     theme: tech_etf
 
-  # —— 贵金属 ETF ——
+  # —— 贵金属 ETF（主仓）——
   - code: "518880"
     name: "黄金ETF华安"
     market: cn

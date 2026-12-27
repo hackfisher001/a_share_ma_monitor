@@ -38,9 +38,17 @@ from src.dip_bands import (
     sigma_multiple,
 )
 from src.notify import send_alert, send_test_ping
-from src.etf_premium import lookup_premium
+from src.etf_premium import PremiumQuote, collect_premiums
+from src.market_days import beijing_now, premium_scan_time, read_snapshot
+from src.core_sleeves import (
+    CoreSleeveConfig,
+    evaluate_gold_add,
+    evaluate_nasdaq_premium,
+    prefer_cheaper_note,
+)
+from src.cn_flow import RetailDumpConfig
 from src.relative import DEFAULT_BENCHMARKS, compare_to_benchmark
-from src.ops import heartbeat_markdown, snapshot_state
+from src.ops import heartbeat_markdown, snapshot_state, notify_transition
 from src.price_context import (
     RECENT_PERCENTILE,
     build_price_context,
@@ -94,6 +102,9 @@ class ScanConfig:
     )
     pending_escalate_pct: float = DEFAULT_ESCALATE_PCT
     pending_ttl_days: int = DEFAULT_PENDING_TTL_DAYS
+    core_sleeves: CoreSleeveConfig = field(default_factory=CoreSleeveConfig)
+    retail_dump: RetailDumpConfig = field(default_factory=RetailDumpConfig)
+    morning_etfs: dict[str, str] = field(default_factory=dict)
 
 
 def _intraday_levels(raw: dict | None) -> tuple[float, ...]:
@@ -161,6 +172,13 @@ def load_watchlist(path: Path) -> tuple[ScanConfig, list[dict]]:
         pending_ttl_days=int(
             (data.get("swing_t") or {}).get("pending_ttl_days", DEFAULT_PENDING_TTL_DAYS)
         ),
+        core_sleeves=CoreSleeveConfig.from_dict(data.get("core_sleeves")),
+        retail_dump=RetailDumpConfig.from_dict(data.get("retail_dump")),
+        morning_etfs={
+            str(code): str(name or code)
+            for code, name in (data.get("morning_etfs") or {}).items()
+            if len(str(code)) == 6 and str(code).isascii() and str(code).isdigit()
+        },
     )
     stocks = data.get("stocks") or []
     if not stocks:
@@ -259,6 +277,7 @@ def _flush_scan_alerts(
     benchmarks: dict[str, str],
     dry_run: bool,
     premium_codes: set[str] | None = None,
+    premiums: dict[str, PremiumQuote] | None = None,
 ) -> int:
     """Send each alert as its own card, sparkline included.
 
@@ -289,8 +308,10 @@ def _flush_scan_alerts(
         if alert.relative is not None:
             parts.append(alert.relative.markdown_line())
         if alert.code.zfill(6) in premium_codes:
-            quote = lookup_premium(alert.code)
-            if quote is not None:
+            quote = (premiums or {}).get(alert.code.zfill(6))
+            if quote is None:
+                parts.append("⚠️ 本次溢价数据不可用")
+            elif not any(quote.markdown_line() in part for part in parts):
                 parts.append(quote.markdown_line())
         channel = _dispatch_alert(
             title=alert.title,
@@ -408,9 +429,7 @@ def run_ma_scan(watchlist_path: Path, dry_run: bool = False, force: bool = False
 
     alerts = 0
     errors = 0
-    # Alerts are held until the scan ends so one market-wide selloff arrives as
-    # one message, and so the benchmark comparison can use symbols fetched later
-    # in the same pass.
+    # Wait for all benchmarks before comparing the individual alerts.
     pending: list[ScanAlert] = []
     peers: dict[str, tuple[str, float | None, pd.DataFrame | None]] = {}
     premium_codes = {
@@ -418,6 +437,20 @@ def run_ma_scan(watchlist_path: Path, dry_run: bool = False, force: bool = False
         for s in stocks
         if s.get("premium") and str(s.get("market") or "cn").lower() == "cn"
     }
+    if config.core_sleeves.enabled:
+        premium_codes |= set(config.core_sleeves.nasdaq_codes)
+    premium_codes &= {str(s.get("code", "")).zfill(6) for s in stocks if s.get("market", "cn") == "cn"}
+    now = beijing_now()
+    if not (premium_codes or config.morning_etfs) or not premium_scan_time(now, state_path.parent):
+        premium_codes = set()
+        premiums = {}
+    else:
+        premiums = collect_premiums(
+            premium_codes, state_path.parent, now=now, save=not dry_run,
+            archive_codes=set(config.morning_etfs),
+        )
+    usable_codes = set()
+    nasdaq_quotes: list[tuple[str, str, object]] = []
 
     for item in stocks:
         code = str(item.get("code", "")).strip()
@@ -428,6 +461,7 @@ def run_ma_scan(watchlist_path: Path, dry_run: bool = False, force: bool = False
         state_key = f"{market}:{code}"
         try:
             bundle = build_bundle(code, name=name, market=market)
+            bundle.theme = str(item.get("theme") or "")
             snap = _snapshot_from_bundle(bundle)
             ctx = build_price_context(bundle.hist, bundle.price, bundle.ma30)
             # The live feed's own 昨收 beats deriving it from history, which can
@@ -442,9 +476,14 @@ def run_ma_scan(watchlist_path: Path, dry_run: bool = False, force: bool = False
             )
             sigma = daily_sigma(bundle.hist)
             peers[state_key] = (snap.name, snap.change_pct, bundle.hist)
-            premium = (
-                lookup_premium(snap.code) if snap.code.zfill(6) in premium_codes else None
-            )
+            premium = premiums.get(snap.code.zfill(6)) if market == "cn" else None
+            if premium:
+                if (snap.as_of != premium.as_of[:10] or abs(snap.price / premium.price - 1) > 0.005):
+                    log.warning("%s 溢价行情与主行情不同步，跳过本轮溢价判断", snap.code)
+                    premiums.pop(snap.code.zfill(6), None)
+                    premium = None
+                elif premium.baseline and premium.baseline.samples >= 60:
+                    usable_codes.add(premium.code)
             log.info(
                 "[%s] %s(%s) price=%.2f ma30=%.2f dev=%+.2f%% 距一年高点=%+.2f%% σ=%s%s 阶段=%s",
                 market.upper(),
@@ -540,7 +579,7 @@ def run_ma_scan(watchlist_path: Path, dry_run: bool = False, force: bool = False
 
             # Multi-level 1-year drawdown observe alerts (each band once per episode).
             if market in config.drawdown_markets:
-                if drawdown > -config.drawdown_reset_pct:
+                if drawdown > -config.drawdown_reset_pct and not dry_run:
                     state.clear_drawdown_levels(state_key)
                 already = () if force else state.drawdown_fired_levels(state_key)
                 dd_signals = crossed_drawdown_levels(
@@ -635,9 +674,97 @@ def run_ma_scan(watchlist_path: Path, dry_run: bool = False, force: bool = False
                         )
                     else:
                         log.info("近期回撤已提醒且未继续走弱，跳过 %s", state_key)
+
+            # Main sleeves (纳指 / 黄金) stay loud even under action_only: these
+            # are the timing clocks for the two biggest holdings.
+            sleeve = config.core_sleeves
+            code6 = snap.code.zfill(6) if market == "cn" else ""
+            if sleeve.enabled and market == "cn" and code6:
+                if code6 in sleeve.nasdaq_codes:
+                    if premium is not None and code6 in usable_codes:
+                        nasdaq_quotes.append((code6, snap.name, premium))
+                    prem_key = f"sleeve:premium:cn:{code6}"
+                    sig = evaluate_nasdaq_premium(
+                        code=snap.code,
+                        name=snap.name,
+                        quote=premium,
+                        mark={} if force else state.pullback_mark(prem_key),
+                        cooldown_days=sleeve.premium_cooldown_days,
+                        year_dd=drawdown,
+                        price_cheap_dd=sleeve.price_cheap_dd,
+                        force=force,
+                    )
+                    if sig is not None:
+                        pending.append(
+                            ScanAlert(
+                                kind=sig.kind,
+                                market=sig.market,
+                                code=sig.code,
+                                name=sig.name,
+                                title=sig.title,
+                                headline=sig.headline,
+                                ctx=ctx,
+                                summary_head=sig.summary_head,
+                                extra=sig.extra,
+                                change_pct=snap.change_pct,
+                                sigma=sigma,
+                                band_pct=sig.band_pct,
+                                severity=sig.severity,
+                                commit=(
+                                    lambda k=prem_key, p=snap.price: state.mark_pullback(
+                                        k, p
+                                    )
+                                ),
+                            )
+                        )
+                if code6 in sleeve.gold_codes:
+                    gold_key = f"sleeve:gold_add:cn:{code6}"
+                    already_gold = (
+                        () if force else state.drawdown_fired_levels(gold_key)
+                    )
+                    gold_sigs, clear_gold = evaluate_gold_add(
+                        code=snap.code,
+                        name=snap.name,
+                        price=snap.price,
+                        hist=bundle.hist,
+                        levels=sleeve.gold_add_levels,
+                        already_fired=already_gold,
+                        reset_pct=sleeve.gold_reset_pct,
+                    )
+                    if clear_gold and not dry_run:
+                        state.clear_drawdown_levels(gold_key)
+                    for gsig in gold_sigs:
+                        pending.append(
+                            ScanAlert(
+                                kind=gsig.kind,
+                                market=gsig.market,
+                                code=gsig.code,
+                                name=gsig.name,
+                                title=gsig.title,
+                                headline=gsig.headline,
+                                ctx=ctx,
+                                summary_head=gsig.summary_head,
+                                change_pct=snap.change_pct,
+                                sigma=sigma,
+                                band_pct=gsig.band_pct,
+                                severity=gsig.severity,
+                                commit=(
+                                    lambda k=gold_key, lv=gsig.level: state.mark_drawdown_level(
+                                        k, float(lv or 0.0)
+                                    )
+                                ),
+                            )
+                        )
         except Exception as exc:
             errors += 1
             log.exception("处理 %s 失败: %s", state_key, exc)
+
+    if nasdaq_quotes:
+        note = prefer_cheaper_note(nasdaq_quotes)
+        if note:
+            for alert in pending:
+                if alert.kind in {"nasdaq_buy", "premium_cheap", "premium_rich"}:
+                    alert.extra = f"{alert.extra}\n{note}".strip() if alert.extra else note
 
     alerts += _flush_scan_alerts(
         pending,
@@ -645,28 +772,50 @@ def run_ma_scan(watchlist_path: Path, dry_run: bool = False, force: bool = False
         benchmarks=config.benchmarks,
         dry_run=dry_run,
         premium_codes=premium_codes,
+        premiums=premiums,
     )
 
-    log.info("完成：触发 %d 条，失败 %d 只", alerts, errors)
+    missing = sorted(premium_codes - usable_codes)
+    if premium_codes:
+        info = f"ETF 溢价可判断 {len(usable_codes)}/{len(premium_codes)} 只。"
+        if missing:
+            info += "缺少同步行情或历史统计，已暂停相关溢价信号 " + "、".join(missing)
+        log.info("%s", info)
+        alerts += int(notify_transition(
+            state_path.parent, "premium", "ETF 溢价监控", healthy=not missing,
+            detail=info, send=send_alert, threshold=3, dry_run=dry_run,
+        ))
+
+    log.info("完成：触发 %d 条，行情失败 %d 只，溢价无法判断 %d 只", alerts, errors, len(missing))
     if not dry_run:
         state.record_scan_health(checked=len(stocks), errors=errors, alerts=alerts)
     # Any fetch failure is a real failure: a partially blind scan used to exit 0
     # simply because some other symbol happened to alert.
-    return 1 if errors else 0
+    return 1 if errors or missing else 0
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="股价监控：MA30 + 多档回撤 + 日/周/月报"
+        description="股价监控：MA30 + 多档回撤 + 日报"
     )
     parser.add_argument("-c", "--config", default=str(ROOT / "watchlist.yaml"))
     parser.add_argument("--dry-run", action="store_true", help="只计算，不发 Webhook")
     parser.add_argument("--force", action="store_true", help="忽略去重与冷却期")
     parser.add_argument("--notify-test", action="store_true", help="飞书连通测试")
     parser.add_argument(
+        "--nasdaq-watch",
+        action="store_true",
+        help="独立检查纳指变化和波动率提醒",
+    )
+    parser.add_argument(
+        "--nasdaq-morning",
+        action="store_true",
+        help="A 股交易日 11:00 单独发送纳指日报",
+    )
+    parser.add_argument(
         "--heartbeat",
         action="store_true",
-        help="发送每日巡检心跳，并备份状态文件",
+        help="备份状态，巡检异常和恢复时提醒",
     )
     parser.add_argument(
         "--payday",
@@ -680,8 +829,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--report",
-        choices=["daily", "weekly", "monthly"],
-        help="发送持仓报告：daily / weekly / monthly",
+        choices=["daily"],
+        help="发送持仓报告：daily",
     )
     parser.add_argument(
         "--market",
@@ -706,21 +855,49 @@ def main() -> None:
         log.info("发薪日提醒已移除，忽略 --payday")
         raise SystemExit(0)
 
+    if args.nasdaq_watch:
+        load_dotenv(ROOT / ".env")
+        from src.nasdaq_watch import watch
+
+        folder = (ROOT / os.getenv("STATE_FILE", "data/alert_state.json")).parent
+        raise SystemExit(watch(folder, send=send_alert, dry_run=args.dry_run))
+
+    if args.nasdaq_morning:
+        load_dotenv(ROOT / ".env")
+        config, stocks = load_watchlist(Path(args.config))
+        folder = (ROOT / os.getenv("STATE_FILE", "data/alert_state.json")).parent
+        from src.nasdaq_morning import run_morning
+
+        raise SystemExit(run_morning(
+            folder, stocks, send=send_alert, dry_run=args.dry_run, funds=config.morning_etfs,
+        ))
+
     if args.heartbeat:
         load_dotenv(ROOT / ".env")
         state_path = ROOT / os.getenv("STATE_FILE", "data/alert_state.json")
         trades_path = ROOT / "data" / "trades.csv"
-        copied = snapshot_state([state_path, trades_path], ROOT / "data" / "backups")
-        log.info("已备份 %d 个状态文件", len(copied))
+        if not args.dry_run:
+            data_dir = state_path.parent
+            files = [state_path, trades_path, data_dir / "health_scan.json",
+                     data_dir / "health_premium.json", data_dir / "news_sent.json",
+                     data_dir / "dividends.json", *data_dir.glob("etf/*-closes.json")]
+            copied = snapshot_state(files, data_dir / "backups")
+            log.info("已备份 %d 个状态文件", len(copied))
         state = AlertState(state_path)
         markdown, healthy = heartbeat_markdown(
             state, pending_count=len(state.pending_actions())
         )
-        if args.dry_run:
-            log.info("[dry-run] 心跳内容:\n%s", markdown)
-        else:
-            send_alert(markdown=markdown, title="每日巡检心跳", prefer_images=False)
-        raise SystemExit(0 if healthy else 1)
+        # Keep independent incidents open overnight. A healthy US scan must
+        # not clear a missing CN indicative value or duplicate its alert.
+        premium_health = read_snapshot(state_path.parent / "health_premium.json")
+        outstanding = bool(premium_health.get("failures"))
+        if outstanding:
+            markdown = markdown.replace("✅ 巡检正常", "常规行情巡检已完成")
+            markdown += "\n" + premium_health["detail"]
+        log.info("巡检结果 %s", markdown)
+        notify_transition(state_path.parent, "scan", "行情巡检", healthy=healthy,
+                          detail=markdown, send=send_alert, dry_run=args.dry_run)
+        raise SystemExit(0 if healthy and not outstanding else 1)
 
     if args.record_trade:
         side, code, quantity_raw, price_raw = args.record_trade
@@ -763,42 +940,33 @@ def main() -> None:
 
     if report_kind:
         load_dotenv(ROOT / ".env")
-        _, stocks = load_watchlist(Path(args.config))
+        config, stocks = load_watchlist(Path(args.config))
         markets = None
         if args.market and args.market.lower() != "all":
             markets = [m.strip().lower() for m in args.market.split(",") if m.strip()]
         state_path = ROOT / os.getenv("STATE_FILE", "data/alert_state.json")
+        state = AlertState(state_path)
         ledger = TradeLedger(ROOT / "data" / "trades.csv")
-        action_md = action_summary_markdown(AlertState(state_path), ledger)
-        income_codes = {
-            str(s.get("code", "")).strip() for s in stocks if s.get("income")
-        }
+        action_md = action_summary_markdown(state, ledger)
         premium_codes = {
             str(s.get("code", "")).strip().zfill(6)
             for s in stocks
             if s.get("premium") and str(s.get("market") or "cn").lower() == "cn"
         }
-        premiums = {}
-        for code in premium_codes:
-            quote = lookup_premium(code)
-            if quote is not None:
-                premiums[code] = quote
-        # 行动清单挂在 A 股日报上；美股单独推送时不再重复发一遍。
-        include_actions = report_kind == "daily" and (
-            markets is None or "cn" in markets
+        has_cn = (markets is None or "cn" in markets) and any(
+            str(s.get("market") or "cn").lower() == "cn" for s in stocks
         )
-        raise SystemExit(
-            run_report(
-                stocks,
-                kind=report_kind,
-                dry_run=args.dry_run,
-                markets=markets,
-                action_markdown=action_md if include_actions else None,
-                ledger=ledger,
-                income_codes=income_codes,
-                premiums=premiums,
-            )
+        premiums = collect_premiums(
+            premium_codes, state_path.parent, save=not args.dry_run, archive_codes=set(config.morning_etfs),
+        ) if has_cn else {}
+        include_actions = report_kind == "daily" and has_cn
+        result = run_report(
+            stocks, kind=report_kind, dry_run=args.dry_run, markets=markets,
+            action_markdown=action_md if include_actions else None,
+            ledger=ledger, premiums=premiums,
+            premium_codes=premium_codes if has_cn else set(), retail_cfg=config.retail_dump,
         )
+        raise SystemExit(result)
 
     raise SystemExit(
         run_ma_scan(Path(args.config), dry_run=args.dry_run, force=args.force)

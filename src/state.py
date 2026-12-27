@@ -11,6 +11,8 @@ import json
 from datetime import date, datetime
 from pathlib import Path
 
+from src.market_days import write_snapshot
+
 
 def _today() -> str:
     return date.today().isoformat()
@@ -109,10 +111,7 @@ class AlertState:
         return marks
 
     def save(self) -> None:
-        self.path.write_text(
-            json.dumps(self._data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        write_snapshot(self.path, self._data)
 
     def already_alerted(self, code: str) -> bool:
         return str(code) in self._data["alerted"]

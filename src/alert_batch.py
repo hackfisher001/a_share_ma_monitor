@@ -111,6 +111,10 @@ KIND_LABELS = {
     "pullback": "近期异常回撤",
     "ma30": "贴近 MA30",
     "drawdown": "回撤观察",
+    "nasdaq_buy": "纳指加仓窗",
+    "premium_cheap": "纳指溢价偏低",
+    "premium_rich": "纳指溢价偏高",
+    "gold_add": "黄金加仓窗",
 }
 
 

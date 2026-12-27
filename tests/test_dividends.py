@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
+
+from src import dividends
 
 from src.dividends import (
     DividendPayment,
     build_profile,
     income_markdown,
     parse_fhps_rows,
+    prepare_dividend_changes,
 )
 
 TODAY = date(2026, 9, 3)
@@ -184,3 +187,120 @@ def test_markdown_sorts_by_yield_and_flags_cuts():
 def test_markdown_is_empty_without_any_yield():
     empty = build_profile("QQQM", [], as_of=TODAY)
     assert income_markdown([("纳指100ETF", "QQQM", empty, 292.0)]) == ""
+
+
+INCOME = [{"code": "600036", "name": "招商银行", "income": True, "market": "cn"}]
+
+
+def _plan(period, amount=1.023, ex_date=None):
+    return DividendPayment(period_end=period, per_share=amount, ex_date=ex_date)
+
+
+def _prior_day():
+    return date.today() - timedelta(days=1)
+
+
+def _future(days=10):
+    return date.today() + timedelta(days=days)
+
+
+def _set_current(tmp_path, payments):
+    dividends._cache_write(tmp_path / "dividends.json", "600036", payments)
+
+
+def _init_plans(tmp_path, payments):
+    _set_current(tmp_path, payments)
+    md, mark_sent = prepare_dividend_changes(INCOME, tmp_path)
+    assert not md
+    assert not (tmp_path / "dividend_plans.json").exists()
+    mark_sent()
+    assert (tmp_path / "dividend_plans.json").is_file()
+
+
+def test_daily_dividend_first_run_refreshes_old_cache_without_replay(monkeypatch, tmp_path):
+    _set_current(tmp_path, [_plan(_prior_day(), 1)])
+    cache = tmp_path / "dividends.json"
+    cache.write_text(cache.read_text().replace(date.today().isoformat(), _prior_day().isoformat()))
+    calls = []
+
+    def fetch(code):
+        calls.append(code)
+        return [_plan(_prior_day(), 1.15)]
+
+    monkeypatch.setattr(dividends, "fetch_dividends", fetch)
+    others = [{"code": "600941"}, {"market": "us", "income": True, "code": "NVDA"}]
+    md, sent = prepare_dividend_changes(INCOME + others, tmp_path)
+    assert not md and calls == ["600036"]
+    assert not (tmp_path / "dividend_plans.json").exists()
+    sent()
+    assert prepare_dividend_changes(INCOME, tmp_path)[0] == ""
+    assert calls == ["600036"]  # same-day cache
+    assert dividends._cache_read(cache, "600036")[0].per_share == 1.15
+
+
+def test_new_plan_retried_until_success_and_no_backfill(monkeypatch, tmp_path):
+    monkeypatch.setattr(dividends, "fetch_dividends", lambda code: [])
+    prior = _plan(_prior_day() - timedelta(days=180))
+    _init_plans(tmp_path, [prior])
+    newest = _plan(_prior_day(), 0.8512)
+    earlier = _plan(prior.period_end - timedelta(days=90), 1.54)
+    _set_current(tmp_path, [earlier, prior, newest])
+    md, _ = prepare_dividend_changes(INCOME, tmp_path)
+    assert "招商银行" in md and "新增每股 0.8512 元" in md and "除息日待定" in md
+    assert "1.54" not in md and md.count("新增") == 1
+    retry, sent = prepare_dividend_changes(INCOME, tmp_path)
+    assert retry == md
+    sent()
+    assert prepare_dividend_changes(INCOME, tmp_path)[0] == ""
+
+
+def test_cash_revision_and_ex_date_updates(tmp_path):
+    period = _prior_day()
+    _init_plans(tmp_path, [_plan(period, 1.2)])
+    _set_current(tmp_path, [_plan(period, 1.0213, _future(7))])
+    md, sent = prepare_dividend_changes(INCOME, tmp_path)
+    assert "每股 1.2 → 1.0213 元" in md
+    assert f"除息日公布 {_future(7)}" in md
+    sent()
+    _set_current(tmp_path, [_plan(period, 1.0213, _future(10))])
+    md, sent = prepare_dividend_changes(INCOME, tmp_path)
+    assert f"除息日 {_future(7)} → {_future(10)}" in md
+    assert "每股" not in md
+    sent()
+    assert prepare_dividend_changes(INCOME, tmp_path)[0] == ""
+
+
+def test_missing_or_inconsistent_rows_never_cancel_or_reset_plans(monkeypatch, tmp_path):
+    period = _prior_day()
+    old = _plan(period - timedelta(days=180), 1.15)
+    latest = _plan(period, 1.1, _future())
+    _init_plans(tmp_path, [old, latest])
+    monkeypatch.setattr(dividends, "fetch_dividends", lambda code: [])
+    for snapshot in (
+        [], [old], [_plan(period, 0.0)], [_plan(period, 1.1)],
+        [latest, _plan(period, 1.32)], [old, latest],
+    ):
+        _set_current(tmp_path, snapshot)
+        md, sent = prepare_dividend_changes(INCOME, tmp_path)
+        assert not md
+        sent()
+        assert dividends._cache_read(tmp_path / "dividend_plans.json", "600036") == [old, latest]
+
+
+def test_incomplete_refresh_preserves_weekly_history(monkeypatch, tmp_path):
+    year = date.today().year - 2
+    complete = [
+        _plan(date(year, 6, 30), 1.013, date(year, 9, 1)),
+        _plan(date(year, 12, 31), 1.003, date(year + 1, 7, 1)),
+    ]
+    _init_plans(tmp_path, complete)
+    cache = tmp_path / "dividends.json"
+    cache.unlink()
+    monkeypatch.setattr(dividends, "fetch_dividends", lambda code: [_plan(_prior_day(), 0.88)])
+    md, sent = prepare_dividend_changes(INCOME, tmp_path)
+    assert "新增每股 0.88 元" in md
+    sent()
+    payments = dividends._cache_read(cache, "600036")
+    assert all(p in payments for p in complete)
+    profile = build_profile("600036", payments, as_of=date.today())
+    assert abs(profile.latest_per_share - 2.016) < 1e-9

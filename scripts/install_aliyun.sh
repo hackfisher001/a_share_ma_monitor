@@ -44,7 +44,14 @@ echo "5 15 * * 1-5 cd ${ROOT} && ./scripts/run_once.sh >> ${ROOT}/data/cron.log 
 echo "*/30 22-23 * * 1-5 cd ${ROOT} && ./scripts/run_once.sh >> ${ROOT}/data/cron.log 2>&1" >>"$TMP"
 echo "*/30 0-3 * * 2-6 cd ${ROOT} && ./scripts/run_once.sh >> ${ROOT}/data/cron.log 2>&1" >>"$TMP"
 
-# 心跳：每天固定说一句话，让「没消息」和「挂了」能区分开；同时备份状态文件
+# 纳指独立检查，与普通行情巡检错开。由程序按美东交易日和夏令时判断。
+echo "15,45 21-23 * * 1-5 cd ${ROOT} && ./scripts/run_once.sh --nasdaq-watch >> ${ROOT}/data/cron.log 2>&1" >>"$TMP"
+echo "15,45 0-6 * * 2-6 cd ${ROOT} && ./scripts/run_once.sh --nasdaq-watch >> ${ROOT}/data/cron.log 2>&1" >>"$TMP"
+
+# A 股交易日北京时间 11:00 获取当时的参考溢价并发送纳指日报。
+echo "0 11 * * 1-5 cd ${ROOT} && ./scripts/run_once.sh --nasdaq-morning >> ${ROOT}/data/cron.log 2>&1" >>"$TMP"
+
+# 每天备份并巡检，仅异常、恢复时通知
 echo "0 21 * * * cd ${ROOT} && ./scripts/run_once.sh --heartbeat >> ${ROOT}/data/cron.log 2>&1" >>"$TMP"
 
 # 日报按市场拆开：A股收盘后推 A 股；美股收盘后再推美股。
@@ -52,12 +59,6 @@ echo "0 21 * * * cd ${ROOT} && ./scripts/run_once.sh --heartbeat >> ${ROOT}/data
 # 星期二到星期六对应美股周一到周五的交易日。
 echo "10 16 * * 1-5 cd ${ROOT} && ./scripts/run_once.sh --report daily --market cn >> ${ROOT}/data/cron.log 2>&1" >>"$TMP"
 echo "30 5 * * 2-6 cd ${ROOT} && ./scripts/run_once.sh --report daily --market us >> ${ROOT}/data/cron.log 2>&1" >>"$TMP"
-
-# 周报：每周日晚上
-echo "0 20 * * 0 cd ${ROOT} && ./scripts/run_once.sh --report weekly >> ${ROOT}/data/cron.log 2>&1" >>"$TMP"
-
-# 月报：每月 1 日早上
-echo "0 9 1 * * cd ${ROOT} && ./scripts/run_once.sh --report monthly >> ${ROOT}/data/cron.log 2>&1" >>"$TMP"
 
 crontab "$TMP"
 rm -f "$TMP"
@@ -70,5 +71,3 @@ echo "MA30 试跑：     ./scripts/run_once.sh --dry-run"
 echo "心跳： ./scripts/run_once.sh --heartbeat --dry-run"
 echo "A股日报： ./scripts/run_once.sh --report daily --market cn"
 echo "美股日报： ./scripts/run_once.sh --report daily --market us"
-echo "周报： ./scripts/run_once.sh --report weekly"
-echo "月报： ./scripts/run_once.sh --report monthly"

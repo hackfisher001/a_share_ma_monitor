@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -48,16 +49,14 @@ def _parse_date(raw: str | None) -> datetime | None:
         return dt.astimezone(timezone.utc)
     except (TypeError, ValueError, IndexError, OverflowError):
         pass
-    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d"):
-        try:
-            fixed = text.replace("Z", "+0000") if fmt.endswith("%z") else text
-            dt = datetime.strptime(fixed[: len("2020-01-01T00:00:00+0000")], fmt)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone(timezone.utc)
-        except ValueError:
-            continue
-    return None
+    try:
+        # Atom timestamps often include fractions or a timezone with a colon.
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _local(tag: str) -> str:
@@ -136,17 +135,12 @@ def fetch_all_sources(
     *,
     lookback_hours: int,
 ) -> list[NewsItem]:
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=lookback_hours)
-    seen: set[str] = set()
-    out: list[NewsItem] = []
-    for source in sources:
-        for item in fetch_source(source):
-            if item.published is not None and item.published < cutoff:
-                continue
-            # Undated items keep if title is new; better to include than miss.
-            key = item.title.strip().lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(item)
-    return out
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=lookback_hours)
+    # News is attached to the main card. Avoid delaying it by one serial
+    # timeout per feed. The digest de-duplicates after validating each link.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return [
+            item for feed in pool.map(fetch_source, sources)
+            for item in feed if item.published and cutoff <= item.published <= now
+        ]

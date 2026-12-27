@@ -97,3 +97,14 @@ def test_bundle_fills_prev_close_when_spot_omits_it(monkeypatch):
     bundle = fq.build_bundle("300024", name="机器人", market="cn")
     assert bundle.prev_close == 16.66
     assert abs((bundle.price / bundle.prev_close - 1.0) * 100.0 - ((15.25 / 16.66) - 1) * 100) < 1e-9
+
+
+def test_new_session_does_not_inherit_yesterday_volume():
+    from datetime import timedelta
+    from src.fetch_quotes import attach_live_close
+    hist = _hist([2, 2.1]).assign(volume=[210, 320], amount=[430, 671])
+    last = pd.Timestamp(hist.iloc[-1]["date"]).date()
+    out = attach_live_close(hist, 2.2, last + timedelta(days=1))
+    assert pd.isna(out.iloc[-1]["volume"]) and pd.isna(out.iloc[-1]["amount"])
+    assert out.iloc[-2]["volume"] == 320
+    assert attach_live_close(hist, 1.6, last - timedelta(days=1)).iloc[-1]["close"] == 2.1
