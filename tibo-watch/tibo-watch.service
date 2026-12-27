@@ -1,0 +1,24 @@
+[Unit]
+Description=Tibo quota announcements to Feishu
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=tibo-watch
+StateDirectoryMode=0700
+LoadCredentialEncrypted=feishu:/etc/tibo-watch/feishu.cred
+WorkingDirectory=/opt/tibo-watch
+ExecStart=/usr/bin/python3 -B -u /opt/tibo-watch/watch.py
+TimeoutStartSec=80
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
