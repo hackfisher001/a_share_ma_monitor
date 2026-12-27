@@ -1,0 +1,4 @@
+/web/data/
+*.db*
+*.cred
+site.conf

@@ -1,0 +1,29 @@
+[Unit]
+Description=Sync Terry archive and send each new message to Feishu
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=terry-watch
+Group=terry-watch
+EnvironmentFile=/etc/terry-watch/site.conf
+Environment=ARCHIVE_PATH=/var/www/terry/data/posts.json
+WorkingDirectory=/opt/terry-watch
+ExecStart=/usr/bin/python3 -B -u /opt/terry-watch/archive.py
+LoadCredentialEncrypted=feishu:/etc/terry-watch/feishu.cred
+StateDirectory=terry-watch
+StateDirectoryMode=0700
+ReadWritePaths=/var/www/terry/data
+UMask=0077
+TimeoutStartSec=180
+MemoryMax=160M
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

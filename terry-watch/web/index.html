@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow,noarchive">
+<meta name="referrer" content="no-referrer">
+<title>Terry · 发言归档</title>
+<link rel="icon" href="https://terry.ronyu.me/avatar.webp">
+<link rel="stylesheet" href="style.css">
+<script defer src="archive.js"></script>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+<symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.6 14A9 9 0 0 1 10 3.4 8.8 8.8 0 1 0 20.6 14Z"/></symbol>
+<symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/></symbol>
+<symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M4 16H3V5q0-2 2-2h10v1"/></symbol>
+<symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.4"/></symbol>
+<symbol id="i-bell" viewBox="0 0 24 24"><path d="M10 20q2 3 4 0M5 11a7 7 0 1 1 14 0q0 4 2 6H3q2-2 2-6M12 2v2"/></symbol>
+<symbol id="i-find" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7.5"/><path d="m16 16 5 5"/></symbol>
+<symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14l4-4M8 10l-3 3a4 4 0 0 0 6 6l3-3m-4-8 3-3a4 4 0 1 1 6 6l-3 3"/></symbol>
+<symbol id="i-up" viewBox="0 0 24 24"><path d="M5 14l7-7 7 7"/></symbol>
+</svg>
+<div class="shell">
+<header>
+ <div class="brandRow"><div class="brand"><div class="avatar"><img src="https://terry.ronyu.me/avatar.webp" alt="Terry"></div>
+ <div><div class="overline">PUBLIC CHANNEL ARCHIVE</div><h1>Terry <i>/</i> <b data-t="title">发言归档</b></h1></div></div>
+ <div class="controls"><div id="languages" class="segments"><button data-lang="0">简</button><button data-lang="1">繁</button><button data-lang="2">EN</button></div>
+ <span class="bar"></span><button class="ico" id="bell"><svg><use href="#i-bell"/></svg><span class="status"></span></button>
+ <button class="ico" id="about"><svg><use href="#i-info"/></svg></button>
+ <button class="ico" id="theme"><svg><use href="#i-moon"/></svg></button></div></div>
+ <div class="intro"><div><p data-t="desc">Terry 的美股与加密资产发言，按时间归档。</p><div id="meta" class="muted" aria-live="polite">正在加载…</div></div>
+ <div id="stats"></div></div>
+</header>
+<div class="layout">
+<main>
+ <div class="query"><svg><use href="#i-find"/></svg><input id="query" type="search" autocomplete="off"><kbd>/</kbd></div>
+ <div id="mobileScope"></div>
+ <div id="filters" class="chips"></div>
+ <div class="row heading"><div><h2 id="heading"></h2> <span id="match" class="muted"></span></div><button id="sort"></button></div>
+ <div id="notice" hidden></div><div id="list" aria-live="polite"></div>
+ <button id="more" hidden></button>
+</main>
+<aside>
+ <section><h3 data-t="groups">频道分组</h3><div id="channels"></div><div id="ratio"><span></span></div></section>
+ <section id="alerts"><div class="row"><h3><span data-t="notify">飞书推送</span> <span id="badge"></span></h3><button class="close" id="dismiss">×</button></div><p data-t="alerts"></p>
+ <div class="muted" id="checked"></div></section>
+ <section class="timeline"><div class="row"><h3 data-t="timeline">时间轴目录</h3><div class="segments" id="modes"><button data-mode="month" data-t="monthly">月</button><button data-mode="day" data-t="daily">日</button></div></div><div id="dates"></div></section>
+ <footer><a href="https://oxkrypton.github.io/OnlyTerry/" target="_blank" rel="noopener noreferrer">OnlyTerry ↗</a></footer>
+</aside>
+</div>
+</div>
+<button id="top" class="ico" hidden><svg><use href="#i-up"/></svg></button>
+<div id="toast" hidden role="status"></div>
+<dialog id="info"><div class="row"><h2></h2><button class="close">×</button></div><p></p><a href="https://oxkrypton.github.io/OnlyTerry/" rel="noreferrer" target="_blank">OnlyTerry ↗</a></dialog>
+<dialog id="lightbox"><button class="close">×</button><img alt=""></dialog>
+</body></html>

@@ -1,0 +1,9 @@
+[Unit]
+Description=Check the public Terry archive every two minutes
+[Timer]
+OnCalendar=*-*-* *:00/2:10
+Persistent=true
+AccuracySec=4s
+Unit=terry-watch.service
+[Install]
+WantedBy=timers.target
