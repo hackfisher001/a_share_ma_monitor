@@ -337,3 +337,64 @@ def test_chart_position_does_not_change_cards_without_a_chart(monkeypatch):
         )
     upload.assert_not_called()
     assert post.call_args_list[0] == post.call_args_list[1]
+
+
+def _mock_webhook(monkeypatch, *responses):
+    from unittest.mock import Mock
+
+    def reply(data):
+        if isinstance(data, Exception):
+            return data
+        resp = Mock(status_code=429 if data == 429 else 200, content=b"json")
+        resp.json.return_value = data
+        return resp
+
+    post = Mock(side_effect=[reply(data) for data in responses])
+    sleep = Mock()
+    monkeypatch.setattr(notify.requests, "post", post)
+    monkeypatch.setattr(notify.time, "sleep", sleep)
+    monkeypatch.setenv("FEISHU_WEBHOOK_URL", "https://example.invalid")
+    return post, sleep
+
+
+@pytest.mark.parametrize("limited", [{"code": 11232}, {"StatusCode": "11232"}, 429])
+def test_feishu_rate_limit_reuses_all_three_images(monkeypatch, limited):
+    import json
+    from unittest.mock import Mock
+    from src import feishu_media
+
+    post, sleep = _mock_webhook(monkeypatch, limited, {"code": 0})
+    upload = Mock(return_value="us")
+    pages = Mock(return_value=["etf1", "etf2"])
+    monkeypatch.setattr(feishu_media, "feishu_app_configured", lambda: True)
+    monkeypatch.setattr(feishu_media, "upload_image_png", upload)
+    monkeypatch.setattr(notify, "_try_upload_table_images", pages)
+    tables = _weekly_tables()[:2]
+    notify.send_feishu(title="纳指日报", markdown="美东收盘", chart_png=b"png", tables=tables)
+    upload.assert_called_once_with(b"png")
+    pages.assert_called_once_with(tables)
+    sleep.assert_called_once_with(2)
+    first, second = post.call_args_list
+    assert first == second
+    elements = json.loads(second.kwargs["data"])["card"]["body"]["elements"]
+    assert [e["img_key"] for e in elements if e["tag"] == "img"] == ["us", "etf1", "etf2"]
+
+
+def test_feishu_repeated_limits_eventually_keep_text(monkeypatch):
+    import json
+    from unittest.mock import call
+
+    post, sleep = _mock_webhook(monkeypatch, *([{"code": 11232}] * 4), {"code": 0})
+    notify.send_feishu(markdown="美东收盘", image_keys=["chart"])
+    assert sleep.call_args_list == [call(2), call(5), call(10)]
+    assert post.call_args_list[:4] == [post.call_args_list[0]] * 4
+    assert post.call_count == 5
+    assert json.loads(post.call_args.kwargs["data"])["card"]["elements"][0]["text"]["content"] == "美东收盘"
+
+
+def test_feishu_timeout_after_limit_stops_retries(monkeypatch):
+    post, sleep = _mock_webhook(monkeypatch, {"code": 11232}, notify.requests.Timeout())
+    with pytest.raises(notify.requests.Timeout):
+        notify.send_feishu(markdown="美东收盘", image_keys=["chart"])
+    sleep.assert_called_once_with(2)
+    assert post.call_count == 2

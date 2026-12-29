@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import time
 from typing import Any
 
 import requests
@@ -29,17 +30,37 @@ def _json_bytes(payload: dict) -> bytes:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
+class _WebhookRateLimited(RuntimeError):
+    """The server explicitly refused delivery due to a rate limit."""
+
+
 def _post_json(url: str, payload: dict, timeout: float = 15.0) -> None:
     resp = requests.post(
         url, data=_json_bytes(payload), headers={"Content-Type": "application/json"}, timeout=timeout
     )
+    if resp.status_code == 429:
+        raise _WebhookRateLimited("HTTP 429")
     resp.raise_for_status()
     data = resp.json() if resp.content else {}
     # WeCom/DingTalk: errcode; Feishu custom bot: StatusCode / code
     if not isinstance(data, dict) or not any(k in data for k in ("errcode", "StatusCode", "code")):
         raise ValueError("Webhook 未返回发送结果")
+    if any(str(data.get(k)) == "11232" for k in ("code", "StatusCode")):
+        raise _WebhookRateLimited("飞书限流 11232")
     if any(data[k] not in (0, "0") for k in ("errcode", "StatusCode", "code") if k in data):
         raise RuntimeError(f"Webhook 返回错误: {data}")
+
+
+def _post_feishu_card(url: str, payload: dict) -> None:
+    # Retry the same card with its existing image keys. Never replay a timeout.
+    for delay in (2, 5, 10):
+        try:
+            _post_json(url, payload)
+            return
+        except _WebhookRateLimited as exc:
+            log.warning("飞书卡片被限流 (%s)，%d 秒后重试原卡片", exc, delay)
+            time.sleep(delay)
+    _post_json(url, payload)
 
 
 def _header_template(title: str) -> str:
@@ -285,7 +306,10 @@ def send_feishu(
                 raise ValueError("飞书消息精简后仍超过 20 KB，未发送截断内容")
             continue
         try:
-            _post_json(url, payload)
+            if style == "v2":
+                _post_feishu_card(url, payload)
+            else:
+                _post_json(url, payload)
             return
         except RuntimeError as exc:
             # An explicit rejection is safe to retry. A timeout after delivery
