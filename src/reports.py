@@ -303,42 +303,6 @@ def _market_header(kind: str, label: str, bundles: list[QuoteBundle]) -> str:
     return "\n".join(lines)
 
 
-def _premium_summary(
-    codes: set[str], premiums: dict[str, PremiumQuote], bundles: list[QuoteBundle],
-) -> str:
-    if not codes:
-        return ""
-    quotes = {b.code: b for b in bundles}
-    lines = [f"**ETF 溢价**　已获取 {len(codes.intersection(premiums))}/{len(codes)}"]
-    for code in sorted(codes):
-        q = premiums.get(code)
-        if q is None:
-            lines.append(f"⚠️ {code} 溢价数据缺失")
-            continue
-        b = quotes.get(code)
-        name = b.name if b else q.name
-        lines.append(f"**{name} {code}　{q.premium_pct:+.2f}%**")
-        if q.prev_premium_pct is not None and q.prev_day:
-            delta = q.premium_pct - q.prev_premium_pct
-            lines.append(f"较 {q.prev_day[5:]} {delta:+.2f} 个百分点")
-        price = f"成交价 {q.price:.3f} / 参考净值 {q.iopv:.4f}"
-        if q.amount is not None:
-            price += f"　成交额 {q.amount / 1e8:.1f} 亿"
-        lines.append(price)
-        if q.baseline is None or q.baseline.samples < 60:
-            lines.append("历史比较不可用")
-        else:
-            lines.append(f"近 {q.baseline.samples} 日溢价中位数 {q.baseline.median_pct:+.2f}%（按公布净值）")
-        stamp = " · ".join(v for v in (q.source, q.as_of) if v)
-        if stamp:
-            lines.append(stamp)
-        if b and q.as_of and q.as_of[:10] != b.as_of:
-            lines.append(f"⚠️ 溢价与行情日期不同，行情截至 {b.as_of}")
-        elif b and abs(q.price - b.price) >= 0.0005:
-            lines.append(f"⚠️ 溢价所用成交价与行情价 {b.price:.3f} 不同")
-    return "\n".join(lines)
-
-
 def _market_tables(
     kind: str,
     market: str,
@@ -402,7 +366,7 @@ def run_report(
     action_markdown: str | None = None,
     ledger: TradeLedger | None = None,
     premiums: dict[str, PremiumQuote] | None = None,
-    premium_codes: set[str] | None = None,
+    premium_codes: set[str] | None = None,  # 兼容旧版手动预览脚本，溢价明细由纳指专报展示。
     news_topics_path: Path | None = None,
     retail_cfg: RetailDumpConfig | None = None,
 ) -> int:
@@ -412,11 +376,6 @@ def run_report(
         raise ValueError(f"未知报告类型: {kind}")
     present = {str(s.get("market") or "cn").lower() for s in stocks}
     targets = list(dict.fromkeys(markets or [m for m in ("cn", "hk", "us") if m in present]))
-    if premium_codes is None:
-        premium_codes = {
-            str(s["code"]).zfill(6) for s in stocks
-            if s.get("premium") and s.get("market", "cn") == "cn"
-        } or set(premiums or {})
     cards = [[m] for m in targets]
     fail_markets = sent = 0
     for card in cards:
@@ -449,8 +408,6 @@ def run_report(
                 fail_markets += 1
             if errors:
                 sections.append(f"⚠️ {label}行情缺失　{'、'.join(errors)}")
-            if market == "cn":
-                sections.append(_premium_summary(premium_codes, premiums or {}, bundles))
             if ledger is not None and bundles:
                 prices = {f"{b.market}:{b.code.upper()}": b.price for b in bundles}
                 sections.append(positions_markdown(ledger, prices))

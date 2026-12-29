@@ -177,18 +177,27 @@ def test_daily_reports_combine_tables_and_only_mark_news_after_sending(monkeypat
     assert cn["tables"][1]["title"].startswith(CN_ETF_TITLE)
     assert "1 涨 · 1 跌" in cn["markdown"]
     assert "招商银行 +" in cn["markdown"] and "纳指科技ETF -" in cn["markdown"]
-    assert "测试源 · 2025-01-01 15:00:00" in cn["markdown"]
-    # The premium has its own date; don't reuse it underneath a newer daily price.
+    # A stale premium must appear neither in the body nor under a newer price.
     assert cn["tables"][1]["rows"][0]["price"] == "2.800"
-    assert "溢价与行情日期不同" in cn["markdown"]
-    assert "较 12-31 -1.03 个百分点" in cn["markdown"]
-    assert "成交额 4.6 亿" in cn["markdown"]
-    assert "历史比较不可用" in cn["markdown"]
-    assert "159941 溢价数据缺失" in cn["markdown"]
+    assert "溢价" not in cn["markdown"] and "测试源" not in cn["markdown"]
     assert "待确认事项" in cn["markdown"] and "待确认事项" not in us["markdown"]
     assert "溢价" not in us["markdown"]
     assert all(c["footer_markdown"] == "新闻标题" for c in calls)
     assert all("股息率" not in c["markdown"] for c in calls)
+
+
+def test_cn_daily_keeps_matching_premium_only_in_etf_table(monkeypatch):
+    from src.etf_premium import PremiumQuote
+
+    calls, _ = _mock_reports(monkeypatch)
+    day = _bundle("纳指科技ETF", "159509", 3.1, 2.8).as_of
+    q = PremiumQuote(code="159509", name="纳指科技ETF", price=2.8, iopv=2.2,
+                     premium_pct=27.27, as_of=f"{day} 15:00:00", source="测试源")
+    run_report([{"code": "159509", "premium": True}], markets=["cn"], premiums={"159509": q})
+    assert len(calls) == 1
+    card = calls[0]
+    assert card["tables"][1]["rows"][0]["price"] == "2.800\n溢价 +27.3%"
+    assert all(word not in card["markdown"] for word in ("溢价", "参考净值", "测试源", "27.27%"))
 
 
 def test_send_failure_and_dry_run_leave_news_unmarked(monkeypatch):
