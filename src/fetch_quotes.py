@@ -246,6 +246,15 @@ class SpotQuote:
     name: str = ""
     prev_close: float | None = None
     as_of: date | None = None
+    volume: float | None = None  # shares / ETF units, never lots
+
+
+def _volume(raw: str, factor: int) -> float | None:
+    try:
+        units = int(raw) * factor
+        return float(units) if units > 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _parse_sina_date(raw: str) -> date | None:
@@ -294,7 +303,8 @@ def parse_tencent_cn_quote(text: str) -> SpotQuote | None:
             as_of = datetime.strptime(raw, "%Y%m%d").date()
         except ValueError:
             as_of = None
-    return SpotQuote(price=price, name=name, prev_close=prev_close, as_of=as_of)
+    volume = _volume(parts[6], 100) if as_of else None
+    return SpotQuote(price=price, name=name, prev_close=prev_close, as_of=as_of, volume=volume)
 
 
 def parse_sina_cn_quote(text: str) -> SpotQuote | None:
@@ -317,7 +327,8 @@ def parse_sina_cn_quote(text: str) -> SpotQuote | None:
     except (TypeError, ValueError):
         prev_close = None
     as_of = _parse_sina_date(parts[30]) if len(parts) > 30 else None
-    return SpotQuote(price=price, name=name, prev_close=prev_close, as_of=as_of)
+    volume = _volume(parts[8], 1) if as_of else None
+    return SpotQuote(price=price, name=name, prev_close=prev_close, as_of=as_of, volume=volume)
 
 
 def parse_eastmoney_cn_quote(payload: dict) -> SpotQuote | None:
@@ -558,6 +569,10 @@ def build_bundle(code: str, name: str = "", market: str = "cn") -> QuoteBundle:
     if spot is not None:
         session = spot.as_of or session
         hist = attach_live_close(hist, spot.price, session)
+        if (market == "cn" and spot.as_of and spot.volume and "volume" in hist
+                and pd.Timestamp(hist.iloc[-1]["date"]).date() == spot.as_of
+                and pd.isna(hist.iloc[-1]["volume"])):
+            hist.iat[-1, hist.columns.get_loc("volume")] = spot.volume
         price = float(spot.price)
         display_name = name or spot.name or display
     else:

@@ -108,7 +108,9 @@ def _draw_sparkline(
                 draw.line([(x, yy), (x, min(yy + dash, chart_bottom))], fill="#AAB4C3")
                 yy += dash * 2
             draw.text((chart_left, bottom - 15 * scale), str(years[0]), fill="#86909C", font=small)
-            draw.text((x + 3 * scale, bottom - 15 * scale), str(years[idx]), fill="#86909C", font=small)
+            year_x = max(x + 3 * scale, chart_left + 28 * scale)
+            year_x = min(year_x, chart_right - 23 * scale)
+            draw.text((year_x, bottom - 15 * scale), str(years[idx]), fill="#86909C", font=small)
         elif years:
             draw.text((chart_left, bottom - 15 * scale), str(years[0]), fill="#86909C", font=small)
 
@@ -116,7 +118,8 @@ def _draw_sparkline(
     px, py = points[peak_idx]
     radius = 3 * scale
     draw.ellipse([px - radius, py - radius, px + radius, py + radius], fill="#F59E0B")
-    draw.text((px + 3 * scale, max(top, py - 12 * scale)), "高", fill="#B45309", font=small)
+    label_x = px + 3 * scale if px < right - 14 * scale else px - 13 * scale
+    draw.text((label_x, max(top, py - 12 * scale)), "高", fill="#B45309", font=small)
 
     lx, ly = points[-1]
     draw.ellipse([lx - radius, ly - radius, lx + radius, ly + radius], fill="#0B4F9C")
@@ -262,6 +265,10 @@ def render_table_png(spec: TableSpec, *, scale: int = 2) -> bytes:
         for row in raw_data
     ]
 
+    flow_index = None
+    if spec.get("kind") == "cn_trends" and "flow" in keys:
+        from src import cn_chart
+        flow_index = keys.index("flow")
     pad_x = 14 * scale
     pad_y = 10 * scale
     title_gap = 12 * scale
@@ -278,6 +285,9 @@ def render_table_png(spec: TableSpec, *, scale: int = 2) -> bytes:
         match = _PX_RE.match(str(cols[i].get("width") or ""))
         if match:
             configured = int(match.group(1)) * scale
+        if i == flow_index:
+            col_widths.append(268 * scale)
+            continue
         if cols[i].get("data_type") == "sparkline":
             col_widths.append(max(configured, 220 * scale))
             continue
@@ -300,6 +310,8 @@ def render_table_png(spec: TableSpec, *, scale: int = 2) -> bytes:
     )
     has_sparkline = any(c.get("data_type") == "sparkline" for c in cols)
     row_h = max(70 * scale if has_sparkline else 36 * scale, content_h + pad_y * 2)
+    if flow_index is not None:
+        row_h = max(row_h, 90 * scale)
     header_h = max(38 * scale, _measure(draw, "字高", font_head)[1] + pad_y * 2)
     title_h = 0
     if title:
@@ -319,7 +331,11 @@ def render_table_png(spec: TableSpec, *, scale: int = 2) -> bytes:
     draw.rectangle([0, y, width, y + header_h], fill="#EEF2F6")
     x = 0
     for i, header in enumerate(headers):
-        draw.text((x + pad_x, y + pad_y), header, fill="#4E5969", font=font_head)
+        if i == flow_index:
+            cn_chart.draw_net_flow(draw, None, (x + pad_x, y, x + col_widths[i] - pad_x, y + header_h),
+                                   scale, _load_font)
+        else:
+            draw.text((x + pad_x, y + pad_y), header, fill="#4E5969", font=font_head)
         x += col_widths[i]
     y += header_h
 
@@ -338,6 +354,11 @@ def render_table_png(spec: TableSpec, *, scale: int = 2) -> bytes:
                 )
                 x += col_widths[i]
                 continue
+            if i == flow_index:
+                area = (x + pad_x, y + pad_y, x + col_widths[i] - pad_x, y + row_h - pad_y)
+                cn_chart.draw_net_flow(draw, rows[r]["detail"], area, scale, _load_font)
+                x += col_widths[i]
+                continue
             # Emphasize name; tint negative/positive lightly via text color.
             fill = "#1F2329"
             if keys[i] == "name":
@@ -346,6 +367,13 @@ def render_table_png(spec: TableSpec, *, scale: int = 2) -> bytes:
                 fill = "#C2410C"
             elif cell.startswith("+") and cell.endswith("%"):
                 fill = "#0F766E"
+            if keys[i] == "recent" and flow_index is not None:
+                body, _, tag = cell.rpartition("\n")
+                if body and tag.startswith(("放量", "缩量")):
+                    cell = body
+                    color = "#B45309" if tag.startswith("放量") else "#2563AB"
+                    draw.text((x + pad_x, y + row_h - pad_y - font_body.getbbox(tag)[3]),
+                              tag, fill=color, font=font_body)
             draw.multiline_text(
                 (x + pad_x, y + pad_y),
                 cell,

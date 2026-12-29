@@ -8,6 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from src.action_digest import positions_markdown
+from src import cn_sse
+from src.cn_review import enrich, highlights, add_sse
+from src.cn_shares import exchange_shares
 from src.digest import MARKET_TITLE, collect_bundles
 from src.cn_flow import CnFlowSnapshot, RetailDumpConfig, collect_cn_flows
 from src.etf_premium import PremiumQuote
@@ -177,6 +180,7 @@ def _row_for(
         ):
             row["price"] += f"\n{quote.short_label()}"
     if flows is not None:
+        row["code"] = bundle.code
         snap = flows.get(str(bundle.code).zfill(6))
         row["flow"] = snap.cell_text() if snap else "—"
     return row
@@ -341,6 +345,9 @@ def _market_tables(
     bundles: list[QuoteBundle],
     premiums: dict[str, PremiumQuote] | None,
     retail_cfg: RetailDumpConfig | None,
+    *,
+    sse_folder: Path | None = None,
+    save: bool = True,
 ) -> list[dict]:
     if market != "cn":
         return _build_tables(kind, bundles)
@@ -352,11 +359,37 @@ def _market_tables(
             log.warning("量能资金批量拉取失败: %s", exc)
     tables = []
     cn_stocks, cn_etfs = _split_cn_bundles(bundles)
+    balances, replies = {}, {}
+    if flows and (sse_folder is not None or any(s.trend for s in flows.values())):
+        latest = max(b.as_of for b in bundles)
+        recent = [b for b in bundles if b.as_of == latest]
+        # The union protects against a single suspended security shifting the window.
+        days = sorted({day for b in recent for day in b.hist["date"].tail(7).dt.strftime("%Y-%m-%d")})[-7:]
+        shares = exchange_shares([b.code for b in cn_etfs if b.as_of == latest], days)
+        if sse_folder is not None:
+            balances, replies = cn_sse.collect([b.code for b in cn_stocks], days, sse_folder, save)
+    else:
+        latest, shares = "", {}
     for label, group in ((CN_STOCK_TITLE, cn_stocks), (CN_ETF_TITLE, cn_etfs)):
-        if group:
-            tables.extend(_build_tables(
-                kind, group, group_label=label, premiums=premiums, flows=flows
-            ))
+        if not group:
+            continue
+        pages = _build_tables(kind, group, group_label=label, premiums=premiums, flows=flows)
+        if latest:
+            is_etf = label == CN_ETF_TITLE
+            by_code = {b.code: b for b in group}
+            for page in pages:
+                page.update(kind="cn_trends", etf=is_etf, date=latest)
+                page["title"] += f"    {latest}"
+                page["columns"][-1]["display_name"] = "净流入额"
+                for row in page["rows"]:
+                    b = by_code[row["code"]]
+                    snap = flows.get(b.code)
+                    items, checked = replies.get(b.code, ([], False))
+                    snap, source = cn_sse.merge_holders(snap, items)
+                    enrich(row, b, snap, is_etf, shares.get(b.code))
+                    if not is_etf and b.code in replies:
+                        add_sse(row, balances.get(b.code), source, checked)
+        tables.extend(pages)
     return tables
 
 
@@ -404,7 +437,14 @@ def run_report(
             if bundles:
                 all_bundles.extend(bundles)
                 sections.append(_market_header(kind, label, bundles))
-                tables.extend(_market_tables(kind, market, bundles, premiums, retail_cfg))
+                market_tables = _market_tables(
+                    kind, market, bundles, premiums, retail_cfg,
+                    sse_folder=Path(__file__).resolve().parents[1] / "data" / "cache" / "sse",
+                    save=not dry_run,
+                )
+                tables.extend(market_tables)
+                if market == "cn":
+                    sections.append(highlights(market_tables))
             else:
                 fail_markets += 1
             if errors:

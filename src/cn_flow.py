@@ -19,6 +19,9 @@ from typing import Any
 import pandas as pd
 import requests
 
+from src.cn_volume import matched_volume
+from src.market_rank import percentile
+
 log = logging.getLogger(__name__)
 
 VOLUME_LOOKBACK = 20
@@ -26,6 +29,45 @@ VOLUME_HIGH = 1.3
 VOLUME_LOW = 0.7
 # 涨跌幅绝对值低于此视为「平盘」，不标放量/缩量涨跌
 FLAT_PCT = 0.15
+
+
+@dataclass(frozen=True)
+class FlowTrend:
+    main: tuple[float, ...]
+    small: tuple[float, ...]
+    outflow_rank: float | None
+
+    @property
+    def five(self):
+        return sum(self.main[-5:])
+
+    @property
+    def out_days(self):
+        return sum(x < 0 for x in self.main[-5:])
+
+
+def _trend(df, hist, include_small=True):
+    if df is None or "主力净流入-净额" not in df:
+        return None
+
+    def series(column, count):
+        days = _days(hist, "date", count)
+        if column not in df or not days or days != _days(df, "日期", count):
+            return ()
+        values = tuple(_num(v) for v in df[column].tail(count))
+        return values if None not in values else ()
+
+    key = "主力净流入-净额"
+    values = series(key, 121)
+    main = values[-20:] or series(key, 20) or series(key, 5)
+    if not main:
+        return None
+    # Larger net outflows have higher ranks. Exclude today from the reference set.
+    rank = percentile(-main[-1], [-v for v in values[:-1]]) if values and main[-1] < 0 else None
+    small = ()
+    if include_small:
+        small = series("小单净流入-净额", len(main)) or series("小单净流入-净额", 5)
+    return FlowTrend(main, small, rank)
 
 
 @dataclass(frozen=True)
@@ -52,6 +94,9 @@ class CnFlowSnapshot:
     retail_week_mean: float | None = None
     retail_outflow_days: int | None = None
     flow_issue: str = ""
+    trend: FlowTrend | None = None
+    holder_scope: str = ""
+    holder_history: tuple[tuple[str, int], ...] = ()
 
     def cell_text(self) -> str:
         lines = [self.volume_label]
@@ -92,7 +137,7 @@ class CnFlowSnapshot:
             if self.holders_change_pct is not None:
                 hc = f"({_fmt_signed_pct(self.holders_change_pct)})"
             period = f"（{self.holders_as_of[:10]}）" if self.holders_as_of else ""
-            lines.append(f"股东{_fmt_holders(self.holders)}{hc}{period}")
+            lines.append(f"{self.holder_scope or '股东'}{_fmt_holders(self.holders)}{hc}{period}")
         elif self.fund_retail_pct is not None or self.fund_inst_pct is not None:
             parts: list[str] = []
             if self.fund_retail_pct is not None:
@@ -421,18 +466,35 @@ def _fetch_holder_count_f10(code: str) -> dict[str, Any] | None:
     except Exception as exc:
         log.debug("F10 股东户数跳过 %s: %s", code, exc)
         return None
-    row = rows[0]
-    holders = _num(row.get("HOLDER_TOTAL_NUM"))
-    if holders is None:
-        holders = _num(row.get("HOLDER_A_NUM"))
-    chg = _num(row.get("TOTAL_NUM_RATIO"))
-    if holders is None:
+    return _holder_trend(rows)
+
+
+def _holder_trend(rows):
+    # Adjacent periods must use the same population, particularly for A+H shares.
+    rows = sorted((r for r in rows if _day(r.get("END_DATE"))),
+                  key=lambda r: _day(r["END_DATE"]), reverse=True)
+    if not rows:
         return None
-    as_of = str(row.get("END_DATE") or "")[:10]
+    a_only = (_num(rows[0].get("HOLDER_A_NUM")) or 0) > 0
+    field = "HOLDER_A_NUM" if a_only else "HOLDER_TOTAL_NUM"
+    points = []
+    for r in rows:
+        day = _day(r["END_DATE"])
+        value = _num(r.get(field))
+        if points and points[-1][0] == day:
+            continue
+        if not value or value < 1:
+            break
+        points.append((day, int(value)))
+        if len(points) == 3:
+            break
+    if not points:
+        return None
     return {
-        "holders": int(holders),
-        "holders_change_pct": chg,
-        "as_of": as_of,
+        "holders": points[0][1], "as_of": points[0][0],
+        "scope": "A股股东" if a_only else "总股东",
+        "history": tuple(reversed(points)),
+        "holders_change_pct": (points[0][1] / points[1][1] - 1) * 100 if len(points) > 1 else None,
     }
 
 
@@ -465,6 +527,7 @@ def _fetch_holder_count_akshare(code: str) -> dict[str, Any] | None:
     return {
         "holders": int(holders),
         "holders_change_pct": chg,
+        "scope": "总股东",
         "as_of": str(row.get("股东户数统计截止日") or ""),
     }
 
@@ -531,6 +594,14 @@ def build_cn_flow(
     history_day = history_days[-1] if history_days else ""
     if not history_day or (expected_day and history_day != expected_day):
         label, ratio = "量能未取得（日期不符）", None
+    elif ratio is not None and looks_like_cn_etf(code):
+        try:
+            days = _days(hist, "date", VOLUME_LOOKBACK + 1)
+            symbol = cn_market_tag(code) + str(code).zfill(6)
+            label, ratio = classify_volume_move(matched_volume(symbol, days, hist), change)
+        except Exception as exc:
+            log.warning("ETF 分时量未核实 %s: %s", code, type(exc).__name__)
+            label, ratio = "量能未取得（分时未核实）", None
     try:
         flow = fetch_fund_flow_row(code) or {}
     except Exception as exc:
@@ -582,6 +653,9 @@ def build_cn_flow(
         holders_change_pct=holders.get("holders_change_pct"),
         flow_as_of=flow_day,
         flow_issue=issue,
+        trend=_trend(flow.get("_df"), hist, retail_cfg.enabled),
+        holder_scope=holders.get("scope", ""),
+        holder_history=holders.get("history", ()),
         holders_as_of=str(holders.get("as_of") or ""),
         fund_retail_pct=fund.get("fund_retail_pct"),
         fund_inst_pct=fund.get("fund_inst_pct"),
